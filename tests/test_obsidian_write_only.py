@@ -17,7 +17,9 @@ from config import IST, Settings
 from data.instruments import OptionInstrument
 from data.option_chain import OptionQuote
 
-SOURCE_DIRS = ("agents", "execution", "intelligence", "strategy", "risk", "data", "learning", "research")
+SOURCE_DIRS = (
+    "agents", "execution", "intelligence", "strategy", "risk", "data", "learning", "research", "knowledge",
+)
 EXCLUDED_FILES = {Path("integrations/obsidian.py")}
 READ_INDICATORS = re.compile(r"\.read_text\(|\.read_bytes\(|\bopen\(|\.glob\(|\.iterdir\(|os\.listdir\(")
 OBSIDIAN_INDICATORS = re.compile(r"obsidian|vault", re.IGNORECASE)
@@ -134,6 +136,26 @@ def test_a_poisoned_vault_never_changes_a_real_run_cycle_outcome(tmp_path):
         assert poisoned_result.thesis.confidence == clean_result.thesis.confidence
     assert poisoned_result.validation.decision == clean_result.validation.decision
     assert poisoned_result.validation.reasons == clean_result.validation.reasons
+
+
+def test_the_new_knowledge_package_never_reads_from_a_vault_path_either():
+    """Phase 2 Piece 13: the new knowledge/ package (schema, entity
+    notes, index, research context, and its own Obsidian filesystem
+    writer) is now included in SOURCE_DIRS above and therefore already
+    covered by the main structural scan. This is a direct, dedicated
+    assertion of that same guarantee scoped to just this new package --
+    extending Brief 20's non-negotiable boundary to it explicitly,
+    rather than relying only on it being swept in by the shared list."""
+    violations = []
+    root = Path(__file__).resolve().parent.parent
+    for path in sorted((root / "knowledge").rglob("*.py")):
+        relative_path = path.relative_to(root)
+        for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            if OBSIDIAN_INDICATORS.search(line) and READ_INDICATORS.search(line):
+                violations.append(f"{relative_path}:{line_number}: {line.strip()}")
+    assert violations == [], "found a real read operation on an obsidian/vault-related line:\n" + "\n".join(
+        violations
+    )
 
 
 def test_orchestrator_constructor_never_reads_the_vault_even_when_it_exists(tmp_path):
