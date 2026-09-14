@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time as time_module
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -746,20 +747,99 @@ class Orchestrator:
             cycle.instrument_token,
             cycle.decision_ledger_candidate_id,
         )
-        self.database.save_open_position(
-            state.entry_order_id, state.opened_at.isoformat(), position_state_to_dict(state)
-        )
+        # Phase 2 Piece 12: a real bug found by this piece's own failure-
+        # injection testing -- this call was completely unwrapped. The
+        # real order has ALREADY filled (paper_broker.place_order, inside
+        # _on_risk_decision, before open_position() is ever reached) by
+        # the time this runs; a real sqlite3 failure here (a locked file,
+        # a full disk) would previously propagate straight up and crash
+        # the caller with NO persisted record of a position that is, in
+        # real economic terms, already open -- invisible to
+        # recover_open_positions on the next restart, and a crash here
+        # could also interrupt whatever else the caller was doing. Now
+        # caught, logged, and escalated at CRITICAL severity (the same
+        # real pattern _persist_session_state already uses) so a human
+        # is alerted to reconcile the real, unpersisted position by hand
+        # -- never silently lost, never allowed to crash the process.
+        try:
+            self.database.save_open_position(
+                state.entry_order_id, state.opened_at.isoformat(), position_state_to_dict(state)
+            )
+        except Exception as exc:  # noqa: BLE001 - a persistence bug must never crash the process after a real fill.
+            message = (
+                f"Failed to persist the real open position order_id={state.entry_order_id} "
+                f"symbol={state.thesis.symbol} entry={state.thesis.entry} -- the real paper fill "
+                f"already happened, but this position is NOT recoverable on the next restart: "
+                f"{type(exc).__name__}: {exc}. Check the real paper broker state and open_positions "
+                "table by hand."
+            )
+            logger.error("open_position_persist_failed %s", message)
+            self.telegram.send_message("CRITICAL", message)
+            self.discord.send_message("CRITICAL", message)
         return state
+
+    def _entry_order_ids_with_a_real_exit_event(self) -> set[str]:
+        """Phase 2 Piece 12: the real, narrow cross-check this piece's
+        own failure-injection testing found necessary -- a real
+        close_open_position persistence failure (caught, see
+        close_open_position_persist_failed) leaves a stale open_positions
+        row for a position that, in real economic terms, has ALREADY
+        closed (the real PaperBroker SELL and self.limits.register_close
+        both already happened; only the row deletion failed). Without
+        this, recover_open_positions would re-supervise and potentially
+        RE-CLOSE it a second real time on the next restart -- empirically
+        confirmed while building this piece: a second real "trade"
+        record and doubled realized_pnl. Every real exit event already
+        carries its own real entry_order_id (added this piece,
+        additively, to the exit event's existing output_summary) -- a
+        pure read of already-persisted real audit evidence, never a new
+        decision path."""
+        exit_event_types = {event_type.value for event_type in _EXIT_REASON_TO_EVENT.values()}
+        already_closed: set[str] = set()
+        for row in self.database.events(limit=100_000):
+            if row["event_type"] not in exit_event_types:
+                continue
+            try:
+                summary = json.loads(row["output_summary"])
+            except (TypeError, ValueError):
+                continue
+            order_id = summary.get("entry_order_id")
+            if order_id:
+                already_closed.add(order_id)
+        return already_closed
 
     def recover_open_positions(self) -> list[PositionState]:
         """Reconstructs any position left open by a prior process (crash,
         restart, kill) from storage.database's open_positions table. A row
         that fails to reconstruct is NOT silently dropped or assumed fine —
         it is escalated via a CRITICAL notification and left in the table
-        for a human to check the actual paper/broker state by hand.
-        """
+        for a human to check the actual paper/broker state by hand. A row
+        whose real entry_order_id already has a real exit event on record
+        (see _entry_order_ids_with_a_real_exit_event's own docstring) is
+        equally never silently resumed -- also escalated, also left in
+        the table for a human to verify and remove by hand, never
+        auto-deleted (removing it automatically would be one more
+        real write that could itself fail)."""
+        already_closed = self._entry_order_ids_with_a_real_exit_event()
         recovered: list[PositionState] = []
         for row in self.database.open_positions():
+            if row["order_id"] in already_closed:
+                message = (
+                    f"Stale open_positions row for order_id={row['order_id']} -- a real exit "
+                    "event already exists for this exact entry, meaning it was already closed "
+                    "in a prior real process (almost certainly a close_open_position "
+                    "persistence failure that could not delete the row). NOT being resumed -- "
+                    "resuming would risk a real duplicate close. Verify the real prior close and "
+                    "remove this stale row by hand."
+                )
+                logger.error("stale_already_closed_open_position %s", message)
+                self.telegram.send_message("CRITICAL", message)
+                self.discord.send_message("CRITICAL", message)
+                self._event(
+                    EventType.SYSTEM_ERROR,
+                    {"reason": "stale_already_closed_open_position", "order_id": row["order_id"]},
+                )
+                continue
             try:
                 recovered.append(position_state_from_dict(row["state"]))
             except (KeyError, ValueError, TypeError) as exc:
@@ -888,9 +968,28 @@ class Orchestrator:
             # a snapshot from whenever the position opened. Harmless on
             # an exit tick too -- _close_position's own close_open_
             # position() call below deletes the row moments later.
-            self.database.save_open_position(
-                state.entry_order_id, state.opened_at.isoformat(), position_state_to_dict(state)
-            )
+            #
+            # Phase 2 Piece 12: wrapped after this piece's own failure-
+            # injection testing found it unguarded -- a real sqlite3
+            # failure on a routine tick-refresh must never crash the
+            # supervision loop; the position stays correctly supervised
+            # in memory for the rest of THIS process's life either way,
+            # only the persisted row goes stale (recoverable via the
+            # entry values already durably saved by open_position()
+            # above, just without the latest trailed-stop/MAE/MFE). Logged
+            # at WARNING, not escalated to CRITICAL like open_position's
+            # own persist failure -- losing one tick's refresh is real but
+            # materially less severe than losing the position record
+            # entirely.
+            try:
+                self.database.save_open_position(
+                    state.entry_order_id, state.opened_at.isoformat(), position_state_to_dict(state)
+                )
+            except Exception as exc:  # noqa: BLE001 - a persistence bug must never crash the supervision loop.
+                logger.warning(
+                    "open_position_tick_refresh_persist_failed order_id=%s error=%s: %s",
+                    state.entry_order_id, type(exc).__name__, exc,
+                )
         if result.notify_stale:
             logger.warning("stale_price_during_open_position symbol=%s", state.thesis.symbol)
             self._event(
@@ -910,7 +1009,40 @@ class Orchestrator:
         ]
         self.limits.register_close(pnl)
         if state.entry_order_id:
-            self.database.close_open_position(state.entry_order_id)
+            # Phase 2 Piece 12: a real bug found by this piece's own
+            # failure-injection testing -- this call was completely
+            # unwrapped, and a real sqlite3 failure here would have
+            # propagated straight up and aborted the REST of this method
+            # (the exit event, review_trade, the whole learning pipeline
+            # below never run) even though the real economic close
+            # already happened (paper_broker.place_order above,
+            # self.limits already mutated). Caught, logged, and escalated
+            # at CRITICAL severity so a human is alerted that the real
+            # open_positions row could NOT be deleted. The row itself is
+            # still stale (a human should remove it once verified), but
+            # recover_open_positions on the next restart no longer
+            # blindly trusts it -- see
+            # _entry_order_ids_with_a_real_exit_event's own docstring for
+            # the real cross-check this piece added after finding
+            # exactly this residual risk empirically (a real, second
+            # duplicate close). Never silently swallowed, and never
+            # allowed to skip the rest of this method -- the real close
+            # already happened and must still be recorded everywhere it
+            # safely can be.
+            try:
+                self.database.close_open_position(state.entry_order_id)
+            except Exception as exc:  # noqa: BLE001 - a persistence bug must never abort recording an already-real close.
+                message = (
+                    f"Failed to delete the real open_positions row for order_id="
+                    f"{state.entry_order_id} after a genuine real close (reason={result.reason}, "
+                    f"pnl={pnl}) -- the row is now STALE: {type(exc).__name__}: {exc}. "
+                    "recover_open_positions will refuse to resume it (a real exit event now "
+                    "exists for this entry_order_id) -- but the stale row itself still needs "
+                    "manual removal after verifying the real close."
+                )
+                logger.error("close_open_position_persist_failed %s", message)
+                self.telegram.send_message("CRITICAL", message)
+                self.discord.send_message("CRITICAL", message)
         if result.reason == "STOP_LOSS":
             candidate = state.thesis.candidate
             self._stopped_out_today.append(
@@ -926,6 +1058,22 @@ class Orchestrator:
             _EXIT_REASON_TO_EVENT.get(result.reason, EventType.FORCED_EXIT),
             {
                 "order_id": order["order_id"],
+                # Phase 2 Piece 12: the real ENTRY order_id, additive --
+                # every other key here already existed. This is what
+                # recover_open_positions below cross-checks against to
+                # detect the one real, confirmed residual risk this
+                # piece's own failure-injection testing found: a real
+                # close_open_position persistence failure (now caught,
+                # see close_open_position_persist_failed) leaves a stale
+                # open_positions row for a position that, in real
+                # economic terms, has ALREADY closed. Without this,
+                # recover_open_positions on the next restart would
+                # re-supervise and potentially re-close it a second real
+                # time (empirically confirmed: doubled realized_pnl, a
+                # second real "trade" record). Never used to change any
+                # real trading/risk/execution decision -- purely a real
+                # audit-trail field a later read cross-checks against.
+                "entry_order_id": state.entry_order_id,
                 "reason": result.reason,
                 "entry": state.thesis.entry,
                 "exit": order["fill_price"],
