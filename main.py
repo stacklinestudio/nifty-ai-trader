@@ -44,8 +44,10 @@ from execution.scheduler import resume_open_positions, run_trading_day
 from integrations.discord import CATEGORIES, DiscordNotifier, webhooks_by_category_from_settings
 from integrations.obsidian import ObsidianExporter
 from integrations.telegram import TelegramNotifier
+from knowledge.event_export import export_promotion_decision
 from learning.auto_promotion_pipeline import run_automatic_promotion_cycle
 from learning.memory import MemoryStore
+from learning.promotion_evidence_types import PROMOTION_EVALUATION_MEMORY_TYPE
 from monitoring.health import check_health, system_health
 from monitoring.live_status_server import (
     build_live_status_server,
@@ -63,6 +65,35 @@ from storage.database import Database
 from strategy.regime_strategy_report import historical_regime_strategy_report
 
 logger = configure_logger(__name__)
+
+
+def export_promotion_decisions(
+    memory: MemoryStore, obsidian: ObsidianExporter, evaluated_experiment_ids, now: datetime.datetime
+) -> None:
+    """Phase 2 Piece 14: best-effort promotion-decision knowledge export
+    for the `auto-promote` CLI command -- a small, independently
+    testable function (rather than inline code in the command handler)
+    so this real post-commit hook has its own direct test coverage,
+    matching knowledge/event_export.py's own "independently testable"
+    design. Called AFTER learning.auto_promotion_pipeline.
+    run_automatic_promotion_cycle (completely unmodified by this piece)
+    has already durably committed one real "promotion_evaluation"
+    MemoryStore record per real id in `evaluated_experiment_ids` --
+    each is found here by its own real source_experiment_memory_id via
+    a real, bounded read-back, never reconstructed. Never raises --
+    the caller still wraps this in its own fail-closed try/except as a
+    second, redundant safety net (Phase 2 Piece 12's own established
+    convention), but nothing here depends on that outer wrapper to
+    stay safe."""
+    evaluated_ids = set(evaluated_experiment_ids)
+    if not evaluated_ids:
+        return
+    try:
+        for entry in memory.recent(memory_type=PROMOTION_EVALUATION_MEMORY_TYPE, limit=50):
+            if entry.get("payload", {}).get("source_experiment_memory_id") in evaluated_ids:
+                export_promotion_decision(obsidian, memory, entry, now)
+    except Exception as exc:  # noqa: BLE001 - a knowledge-export bug must never break this command.
+        logger.warning("knowledge_export_failed entity_type=promotion_decision error=%s", exc)
 
 
 def engine(settings: Settings) -> BacktestEngine:
@@ -803,6 +834,12 @@ def main() -> int:
             candles[["open", "high", "low", "close", "volume"]].astype(float),
             memory,
             datetime.datetime.now(IST),
+        )
+        # Phase 2 Piece 14: best-effort promotion-decision knowledge
+        # export -- see export_promotion_decisions's own docstring.
+        export_promotion_decisions(
+            memory, ObsidianExporter(settings.obsidian_vault_path),
+            summary.evaluated_experiment_ids, datetime.datetime.now(IST),
         )
         print(json.dumps(summary.to_dict(), indent=2))
         return 0

@@ -1,11 +1,21 @@
 """Phase 2 Piece 13, Requirement I (items 13-20): the cross-cutting
 safety invariants.
+
+Extended by Phase 2 Piece 14 (Knowledge Graph Integration): Piece 14
+explicitly sanctions a direct, wrapped `knowledge.*` import into
+agents/orchestrator.py/main.py -- see
+test_every_knowledge_call_in_the_orchestrator_is_wrapped_in_a_try_except
+and test_no_other_live_trading_module_imports_the_knowledge_package
+below for the updated, still-real structural guarantees this piece
+checks in place of Piece 13's own stricter "orchestrator never imports
+knowledge" proxy rule.
 """
 
 from __future__ import annotations
 
 import ast
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from agents.orchestrator import Orchestrator
 from config import IST, Settings
@@ -101,12 +111,15 @@ def test_research_context_module_never_calls_an_ai_provider_itself():
 # 17: promotion engine remains the sole promotion authority
 
 
+KNOWLEDGE_MODULE_PATHS = (
+    "knowledge/schema.py", "knowledge/entity_notes.py",
+    "knowledge/obsidian_knowledge_writer.py", "knowledge/index.py",
+    "knowledge/research_context.py", "knowledge/event_export.py",
+)
+
+
 def test_no_knowledge_module_imports_promotion_engine_or_calls_decide():
-    for path in (
-        "knowledge/schema.py", "knowledge/entity_notes.py",
-        "knowledge/obsidian_knowledge_writer.py", "knowledge/index.py",
-        "knowledge/research_context.py",
-    ):
+    for path in KNOWLEDGE_MODULE_PATHS:
         with open(path, encoding="utf-8") as handle:
             tree = ast.parse(handle.read())
         imported = set()
@@ -120,11 +133,7 @@ def test_no_knowledge_module_imports_promotion_engine_or_calls_decide():
 
 
 def test_no_knowledge_module_imports_risk_agent_or_health_gate():
-    for path in (
-        "knowledge/schema.py", "knowledge/entity_notes.py",
-        "knowledge/obsidian_knowledge_writer.py", "knowledge/index.py",
-        "knowledge/research_context.py",
-    ):
+    for path in KNOWLEDGE_MODULE_PATHS:
         with open(path, encoding="utf-8") as handle:
             tree = ast.parse(handle.read())
         imported = set()
@@ -136,19 +145,85 @@ def test_no_knowledge_module_imports_risk_agent_or_health_gate():
         assert not any("system_health_gate" in name or "trading_agents" in name for name in imported), path
 
 
-def test_agents_orchestrator_never_imports_the_knowledge_package():
-    """The strongest, most direct proof: the live decision path cannot
-    read from, or be influenced by, the knowledge layer at all -- it
-    never imports it."""
-    with open("agents/orchestrator.py", encoding="utf-8") as handle:
-        tree = ast.parse(handle.read())
+def test_event_export_module_never_calls_an_ai_provider_or_places_an_order():
+    """Phase 2 Piece 14: knowledge/event_export.py is the one new
+    knowledge/*.py module this piece adds, and the one now imported
+    directly by agents/orchestrator.py/main.py -- the same structural
+    guarantees research_context.py already proved for itself
+    (test_research_context_module_never_calls_an_ai_provider_itself
+    above) must hold here too: never calls the real AI provider, never
+    places a real order, never imports paper_broker/risk_manager."""
+    with open("knowledge/event_export.py", encoding="utf-8") as handle:
+        source = handle.read()
+        tree = ast.parse(source)
+    assert "AIRouter(" not in source
+    assert ".analyze(" not in source
+    assert "place_order(" not in source
     imported = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module:
             imported.add(node.module)
         elif isinstance(node, ast.Import):
             imported.update(alias.name for alias in node.names)
-    assert not any(name.startswith("knowledge") for name in imported)
+    assert not any("paper_broker" in name or "risk_manager" in name for name in imported)
+
+
+def test_every_knowledge_call_in_the_orchestrator_is_wrapped_in_a_try_except():
+    """Phase 2 Piece 14 deliberately supersedes this test's own former
+    assertion ("agents/orchestrator.py never imports knowledge") -- that
+    was always a PROXY for the real invariant, appropriate back when
+    Piece 13 had no legitimate reason to wire anything in. Piece 14's
+    brief explicitly sanctions a direct `knowledge.*` import into the
+    live orchestrator, on one condition: "unless the integration is
+    strictly best-effort and failure-isolated." This test checks THAT
+    real invariant directly and structurally -- every single call to a
+    name imported from a `knowledge.*` submodule inside
+    agents/orchestrator.py must occur textually inside a real
+    try/except block (Phase 2 Piece 12's own established "a bug here
+    must never break the trading loop" convention, reused verbatim by
+    every one of this piece's own new call sites -- see e.g.
+    _close_position/_event/run_cycle's own new blocks)."""
+    with open("agents/orchestrator.py", encoding="utf-8") as handle:
+        source = handle.read()
+    tree = ast.parse(source)
+    knowledge_names = {
+        alias.asname or alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("knowledge")
+        for alias in node.names
+    }
+    assert knowledge_names, "expected agents/orchestrator.py to import from knowledge.* (Phase 2 Piece 14)"
+    try_ranges = [
+        (node.lineno, node.end_lineno)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Try)
+    ]
+    unwrapped = []
+    for node in ast.walk(tree):
+        is_knowledge_call = (
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in knowledge_names
+        )
+        if is_knowledge_call and not any(start <= node.lineno <= end for start, end in try_ranges):
+            unwrapped.append(f"line {node.lineno}: {node.func.id}(...)")
+    assert unwrapped == [], "found a knowledge.* call outside any try/except:\n" + "\n".join(unwrapped)
+
+
+def test_no_other_live_trading_module_imports_the_knowledge_package():
+    """The narrower, still-real guarantee this piece keeps: ONLY
+    agents/orchestrator.py (this piece's own explicit, wrapped, best-
+    effort integration point) and main.py (the auto-promote CLI command
+    -- see its own docstring) import knowledge.* among this project's
+    real trading-relevant modules. execution/, risk/, strategy/ -- the
+    actual decision/risk/execution machinery -- still never do."""
+    violations = []
+    for directory in ("execution", "risk", "strategy"):
+        for path in sorted(Path(directory).rglob("*.py")):
+            with open(path, encoding="utf-8") as handle:
+                tree = ast.parse(handle.read())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("knowledge"):
+                    violations.append(str(path))
+    assert violations == [], f"unexpected knowledge.* import(s) outside orchestrator/main: {violations}"
 
 
 # 19: no live trading is enabled

@@ -56,6 +56,14 @@ from execution.session_state import (
 from integrations.discord import DiscordNotifier, webhooks_by_category_from_settings
 from integrations.obsidian import ObsidianExporter, render_decision_note
 from integrations.telegram import TelegramNotifier
+from knowledge.event_export import (
+    export_experiment,
+    export_hypothesis,
+    export_losing_trade,
+    export_regime,
+    export_system_incident,
+    export_trade_outcome,
+)
 from learning.memory import MemoryStore
 from learning.trade_review_context import build_trade_review_context
 from monitoring.live_status_server import dashboard_url, kite_chart_url, live_status_url
@@ -330,6 +338,32 @@ class Orchestrator:
             self.telegram.send_event(event)
         except Exception as exc:  # noqa: BLE001 - a notification bug must never break the trading loop.
             logger.warning("telegram_event_dispatch_failed event_type=%s error=%s", kind, exc)
+        if kind == EventType.SYSTEM_ERROR:
+            # Phase 2 Piece 14: best-effort system-incident knowledge
+            # export, centralized here so every real SYSTEM_ERROR call
+            # site in this class (recover_open_positions,
+            # supervise_once's stale-price path, run_supervised's
+            # failure handler) is covered without touching each one
+            # individually. The real audit_events row is ALREADY
+            # durably committed by self.bus.publish above (its
+            # audit_sink is self.database.save_event, called
+            # synchronously before this line ever runs) -- nothing here
+            # can run before that real commit. Separate try/except from
+            # Discord/Telegram above, same fail-closed, non-fatal
+            # convention Phase 2 Piece 12 already established elsewhere
+            # in this class (see e.g. _persist_session_state's own
+            # docstring): a knowledge-export bug must never break the
+            # trading loop.
+            try:
+                rows = self.database.events(limit=5)
+                row = next((r for r in rows if r.get("event_id") == event.event_id), None)
+                if row is not None:
+                    export_system_incident(self.obsidian, self.memory, row, datetime.now(IST))
+            except Exception as exc:  # noqa: BLE001 - a knowledge-export bug must never break the trading loop.
+                logger.warning(
+                    "knowledge_export_failed entity_type=system_incident event_id=%s error=%s",
+                    event.event_id, exc,
+                )
 
     def _record_decision_artifact(
         self, state: _CycleState, decision_ledger_candidate_id: str | None
@@ -510,6 +544,24 @@ class Orchestrator:
                 decision_ledger_candidate_id = snapshot.candidate_id
             except Exception as exc:  # noqa: BLE001 - a persistence bug must never break the trading loop.
                 logger.warning("decision_ledger_persist_failed error=%s", exc)
+            if decision_ledger_candidate_id is not None:
+                # Phase 2 Piece 14: best-effort regime knowledge export --
+                # a SEPARATE try/except from the real persistence above,
+                # deliberately, so a knowledge-export bug can never be
+                # mistaken for (or mask) a real decision-ledger
+                # persistence failure, and can never prevent
+                # decision_ledger_candidate_id (already set above, used
+                # by the rest of this real cycle) from being available.
+                # `snapshot` is guaranteed bound here -- this branch only
+                # runs when the try block above completed without
+                # raising.
+                try:
+                    export_regime(self.obsidian, self.memory, snapshot.to_dict(), datetime.now(IST))
+                except Exception as exc:  # noqa: BLE001 - a knowledge-export bug must never break the trading loop.
+                    logger.warning(
+                        "knowledge_export_failed entity_type=regime candidate_id=%s error=%s",
+                        decision_ledger_candidate_id, exc,
+                    )
 
         self._event(EventType.SYSTEM_STARTED, {"trading_mode": self.settings.trading_mode})
         self._event(EventType.MARKET_PREP_STARTED, {"workflow": "research"})
@@ -1102,7 +1154,16 @@ class Orchestrator:
         except Exception as exc:  # noqa: BLE001 - enrichment only; must never block the real close.
             logger.warning("trade_review_context_build_failed error=%s", exc)
 
-        self.review_trade(
+        # Phase 2 Piece 14: `review` was previously discarded here --
+        # capturing it is a pure, backward-compatible widening (every
+        # other caller of review_trade still ignores its return value
+        # exactly as before). review.data below carries the real,
+        # already-persisted canonical records this exact call commits
+        # (agents/trading_agents.py::PostTradeAgent.analyze's own
+        # outcome_record/experiment_entry/ai_hypothesis_entry) -- read
+        # back by PostTradeAgent itself via their own real memory_id,
+        # never reconstructed here.
+        review = self.review_trade(
             {
                 "outcome": "WIN" if pnl > 0 else "LOSS",
                 "pnl": pnl,
@@ -1164,6 +1225,35 @@ class Orchestrator:
             )
         except Exception as exc:  # noqa: BLE001 - a vault write failure must never break the trading loop.
             logger.warning("obsidian_trade_journal_export_failed order_id=%s error=%s", order["order_id"], exc)
+
+        # Phase 2 Piece 14: best-effort knowledge-graph export for this
+        # real closed trade -- the exact same fail-closed, non-fatal
+        # try/except convention as the real Obsidian trade-journal
+        # export directly above (and Piece 12's own "a persistence bug
+        # must never break the trading loop" pattern elsewhere in this
+        # class). The real trade has ALREADY closed (paper_broker.
+        # place_order above) and review_trade above has ALREADY
+        # committed every canonical record read here -- nothing below
+        # can run before those real commits, and nothing below can ever
+        # undo them. knowledge/event_export.py's own functions already
+        # never raise on their own; this outer except is a second,
+        # redundant safety net, matching how the Obsidian write above is
+        # still wrapped even though export_markdown also already fails
+        # closed internally.
+        try:
+            outcome_record = review.data.get("outcome_record")
+            if outcome_record is not None:
+                export_trade_outcome(self.obsidian, self.memory, outcome_record, now)
+                export_losing_trade(self.obsidian, self.memory, outcome_record, now)
+            experiment_entry = review.data.get("experiment_entry")
+            if experiment_entry is not None:
+                export_experiment(self.obsidian, self.memory, experiment_entry, now)
+            ai_hypothesis_entry = review.data.get("ai_hypothesis_entry")
+            if ai_hypothesis_entry is not None:
+                export_hypothesis(self.obsidian, self.memory, ai_hypothesis_entry, now)
+                export_experiment(self.obsidian, self.memory, ai_hypothesis_entry, now)
+        except Exception as exc:  # noqa: BLE001 - a knowledge-export bug must never break the trading loop.
+            logger.warning("knowledge_export_failed order_id=%s error=%s", order["order_id"], exc)
 
     def run_supervised(
         self,

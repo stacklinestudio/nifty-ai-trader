@@ -368,11 +368,29 @@ class PostTradeAgent(BaseAgent):
                 },
                 datetime.now(IST),
             )
-        create_experiment(
+        # Phase 2 Piece 14: the exact real dict just persisted above as
+        # the canonical "trade" MemoryStore record -- captured HERE,
+        # before `outcome_record` (the dataclass) is later reassigned via
+        # dataclasses.replace(...) below (to attach ai_hypothesis_
+        # reference once an AI hypothesis exists). The already-persisted
+        # "trade" record is never retroactively updated (MemoryStore is
+        # append-only), so a knowledge-export reader must see the SAME
+        # dict that was actually written, not the later-mutated one.
+        persisted_outcome_record = outcome_record.to_dict() if outcome_record is not None else None
+        # Phase 2 Piece 14: the real memory_id this plain Experiment was
+        # just committed under, read back immediately (see _read_back's
+        # own docstring for why a read-back rather than trusting the
+        # in-process dict) -- purely additive, carried out on review.data
+        # below so agents/orchestrator.py's own post-commit knowledge-
+        # export hook (_close_position) can export a real Experiment note
+        # for THIS exact already-persisted record without guessing at,
+        # or re-deriving, its id.
+        experiment_memory_id = create_experiment(
             self.memory,
             Experiment(hypothesis, {"setup_type": setup_type, "entry_regime": entry_regime}, "v2"),
             datetime.now(IST),
         )
+        experiment_entry = self._read_back("experiment", experiment_memory_id)
         ai_explanation = self._explain(outcome, pnl, setup_type, exit_reason, mae, mfe, hold_seconds)
 
         # Phase 2 Pieces 2-3, extended by Piece 5: real historical context
@@ -386,6 +404,7 @@ class PostTradeAgent(BaseAgent):
         ai_hypothesis_condition: HypothesisCondition | None = None
         ai_hypothesis_evaluation_dict: dict[str, Any] | None = None
         ai_lesson: str | None = None
+        ai_hypothesis_entry: dict[str, Any] | None = None
         if review_context_facts is not None:
             # Phase 2 Piece 8: the real Phase 1 decision-ledger candidate id
             # this closed trade traces back to, when known -- the same
@@ -419,6 +438,11 @@ class PostTradeAgent(BaseAgent):
                     ),
                     datetime.now(IST),
                 )
+                # Phase 2 Piece 14: same real read-back pattern as the
+                # plain Experiment above, applied to this AI-proposed one
+                # -- the exact already-persisted record, by its own real
+                # memory_id, never reconstructed.
+                ai_hypothesis_entry = self._read_back("experiment", ai_hypothesis_experiment_id)
                 # Requirement 2's "original AI prediction/hypothesis
                 # reference": the already-persisted "trade" record can't
                 # be retroactively updated (MemoryStore is deliberately
@@ -465,7 +489,38 @@ class PostTradeAgent(BaseAgent):
             ai_hypothesis_evaluation=ai_hypothesis_evaluation_dict,
             ai_lesson=ai_lesson,
             outcome_id=outcome_record.outcome_id if outcome_record else None,
+            # Phase 2 Piece 14: the exact real, already-persisted
+            # canonical records this call just committed -- never
+            # rebuilt/guessed by a caller. None whenever the underlying
+            # real commit above never happened (e.g. no real
+            # review_context_facts, or no real AI hypothesis this
+            # trade). agents/orchestrator.py::_close_position reads
+            # these to drive its own best-effort, failure-isolated
+            # knowledge-graph export -- see that method's own docstring.
+            outcome_record=persisted_outcome_record,
+            experiment_entry=experiment_entry,
+            ai_hypothesis_entry=ai_hypothesis_entry,
         )
+
+    def _read_back(self, memory_type: str, memory_id: str | None) -> dict[str, Any] | None:
+        """Phase 2 Piece 14: a real, bounded read-back (limit=5) of a
+        record THIS SAME CALL just wrote via memory.append, by its own
+        real memory_id -- confirms the exact persisted row (post-JSON-
+        round-trip, exactly what any future real reader would see)
+        rather than trusting the in-process dict, which could in
+        principle diverge from what was actually serialized/stored.
+        None (never guessed or fabricated) whenever memory_id is falsy
+        or the row can't be found in the most recent 5 rows of that real
+        memory_type -- structurally impossible in normal operation
+        (single-threaded, called immediately after the matching
+        memory.append), so a miss here is treated as "nothing to export
+        this time," never an error."""
+        if not memory_id:
+            return None
+        for entry in self.memory.recent(memory_type=memory_type, limit=5):
+            if entry.get("memory_id") == memory_id:
+                return entry
+        return None
 
     def _explain(
         self,
