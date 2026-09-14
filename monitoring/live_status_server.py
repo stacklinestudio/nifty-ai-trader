@@ -90,6 +90,18 @@ DASHBOARD_REFRESH_SECONDS = 30
 # number looking current.
 STALE_AFTER_SECONDS = DASHBOARD_REFRESH_SECONDS * 2
 
+# Phase 2 Piece 11: a real, explicit, dashboard-only threshold -- no
+# existing project convention already covers "how long can the browser
+# go without a genuinely SUCCESSFUL /api/live-state poll before we tell
+# the viewer the connection itself looks down," so this is a new,
+# conservative one, chosen the same way STALE_AFTER_SECONDS already was
+# (a small multiple of the real poll interval it measures against), not
+# tuned against any real trading/backtest data. This governs ONLY the
+# dashboard's own DISCONNECTED badge -- it can never block, delay, or
+# alter a real trading decision; the live trading loop has no dependency
+# on this module at all.
+DISCONNECT_AFTER_SECONDS = LIVE_POLL_SECONDS * 3
+
 # Final Brief: real, already-archived candle data (Brief 4-15's own
 # real minute-bar CSVs). No live tick-to-candle pipeline exists yet in
 # this project -- this is the most recent REAL archived data, read
@@ -553,6 +565,67 @@ def _gate_check(gate: Any, name: str) -> Any:
     return None
 
 
+def _build_canonical_state_view(settings: Settings, database: Database, now: datetime) -> dict[str, Any]:
+    """Phase 2 Piece 11: the remaining canonical fields the dashboard
+    audit found genuinely absent from the payload -- market session,
+    the real regime the live system's own setup selection last used,
+    the latest real decision-ledger timestamp, and the latest real
+    learning/experiment and promotion evidence (Pieces 8-10). Every
+    field is read straight from its own existing canonical store --
+    never recomputed, never a second source of truth. Slow-moving,
+    control-plane data (changes on the order of minutes, not seconds),
+    so it belongs on the real DASHBOARD_REFRESH_SECONDS-cached HEALTH
+    tier alongside the gate/LTP fields it's assembled next to (see
+    build_dashboard_view), not the fast, uncached tier.
+
+    Explicit None (never fabricated) whenever the underlying real store
+    has nothing yet -- e.g. this project's own real, current state:
+    zero real closed trades exist anywhere, so `latest_experiment`/
+    `latest_promotion_evaluation` are honestly None on the real
+    production database today."""
+    from learning.memory import MemoryStore
+    from learning.promotion_evidence_types import PROMOTION_EVALUATION_MEMORY_TYPE
+
+    regime = None
+    decision_ledger_timestamp = None
+    entries = database.recent_decision_ledger_entries(limit=1)
+    if entries:
+        latest_entry = entries[-1]
+        regime = latest_entry.get("regime")
+        decision_ledger_timestamp = latest_entry.get("timestamp")
+
+    memory = MemoryStore(settings.database_path)
+
+    latest_experiment = None
+    experiment_rows = memory.recent(memory_type="experiment", limit=1)
+    if experiment_rows:
+        row = experiment_rows[0]
+        latest_experiment = {
+            "hypothesis": row["payload"].get("hypothesis"),
+            "status": row["payload"].get("status"),
+            "timestamp": row["timestamp"],
+        }
+
+    latest_promotion_evaluation = None
+    promotion_rows = memory.recent(memory_type=PROMOTION_EVALUATION_MEMORY_TYPE, limit=1)
+    if promotion_rows:
+        row = promotion_rows[0]
+        decision = row["payload"].get("decision", {})
+        latest_promotion_evaluation = {
+            "promote": decision.get("promote"),
+            "reasons": decision.get("reasons"),
+            "timestamp": row["timestamp"],
+        }
+
+    return {
+        "market_session": _market_session_label(settings, now),
+        "regime": regime,
+        "decision_ledger_timestamp": decision_ledger_timestamp,
+        "latest_experiment": latest_experiment,
+        "latest_promotion_evaluation": latest_promotion_evaluation,
+    }
+
+
 def _build_pnl_position_events_view(settings: Settings, database: Database, today: date) -> dict[str, Any]:
     """The cheap, real, DB-only slice of the dashboard's data -- real
     open position(s), real today's realized/unrealized P&L, real
@@ -659,6 +732,7 @@ def build_dashboard_view(
         events,
         ("MARKET_RESEARCH_COMPLETE", "SIGNAL_CREATED", "TRADE_VALIDATED", "RISK_APPROVED", "RISK_REJECTED"),
     )
+    canonical_state = _build_canonical_state_view(settings, database, now_dt)
 
     return {
         "today": today.isoformat(),
@@ -669,6 +743,7 @@ def build_dashboard_view(
         "candles_live": candles_live,
         "candles_source": csv_path.name if csv_path else None,
         "latest_signal": latest_signal,
+        "latest_signal_timestamp": latest_signal.get("timestamp") if latest_signal else None,
         "ev_estimate": ev_estimate,
         "pipeline": pipeline,
         "position": pnl_view["position"],
@@ -682,6 +757,11 @@ def build_dashboard_view(
         "notifications_status": _gate_check(gate, "notifications"),
         "kite_status": _gate_check(gate, "kite_connection"),
         "events": events,
+        "market_session": canonical_state["market_session"],
+        "regime": canonical_state["regime"],
+        "decision_ledger_timestamp": canonical_state["decision_ledger_timestamp"],
+        "latest_experiment": canonical_state["latest_experiment"],
+        "latest_promotion_evaluation": canonical_state["latest_promotion_evaluation"],
     }
 
 
@@ -722,7 +802,9 @@ def _classify_event_kind(event_type: str) -> str:
     return "system"
 
 
-def build_live_state_payload(health_view: dict[str, Any], fast_view: dict[str, Any]) -> dict[str, Any]:
+def build_live_state_payload(
+    health_view: dict[str, Any], fast_view: dict[str, Any], now: datetime | None = None
+) -> dict[str, Any]:
     """Combines the two real, independently-fresh tiers into one JSON
     payload. `health_view` is the real `DASHBOARD_REFRESH_SECONDS`-
     cached dashboard view (its own real `computed_at` is up to that many
@@ -732,15 +814,40 @@ def build_live_state_payload(health_view: dict[str, Any], fast_view: dict[str, A
     of right now -- reported as `fast_computed_at`. `events` carries
     `event_id` specifically so the client can tell a genuinely NEW real
     event apart from one it has already rendered (for the real
-    slide-in animation), without guessing from timestamps alone."""
+    slide-in animation), without guessing from timestamps alone.
+
+    Phase 2 Piece 11: `health_age_seconds`/`health_status` make the
+    real freshness contract explicit IN the payload itself, computed
+    server-side against `now` (injectable for deterministic tests;
+    defaults to a real wall-clock read) using the SAME real
+    STALE_AFTER_SECONDS threshold the client already applies -- never a
+    new, second threshold. There is no equivalent `fast_status`: the
+    fast tier is always built fresh, right before this call, so a
+    server-computed "fast age" would always read ~0 regardless of
+    whether the BROWSER's own polls are actually succeeding -- that
+    would be a fabricated signal, not real freshness information. The
+    real, meaningful "is the browser's connection to this server
+    healthy" question can only be answered client-side, from whether
+    its own polls have kept succeeding -- see render_dashboard's JS."""
+    now = now or datetime.now(IST)
     gate = health_view["gate"]
     nifty_ltp = health_view["nifty_ltp"]
     position = fast_view["position"]
     realized = fast_view["realized_pnl_today"]
     unrealized = fast_view["unrealized_pnl_today"]
+    health_computed_at = datetime.fromisoformat(health_view["computed_at"])
+    health_age_seconds = max(0.0, (now - health_computed_at).total_seconds())
     return {
         "health_computed_at": health_view["computed_at"],
-        "fast_computed_at": datetime.now(IST).isoformat(timespec="seconds"),
+        "fast_computed_at": now.isoformat(timespec="seconds"),
+        "health_age_seconds": round(health_age_seconds, 1),
+        "health_status": "STALE" if health_age_seconds > STALE_AFTER_SECONDS else "FRESH",
+        "market_session": health_view.get("market_session"),
+        "regime": health_view.get("regime"),
+        "decision_ledger_timestamp": health_view.get("decision_ledger_timestamp"),
+        "latest_signal_timestamp": health_view.get("latest_signal_timestamp"),
+        "latest_experiment": health_view.get("latest_experiment"),
+        "latest_promotion_evaluation": health_view.get("latest_promotion_evaluation"),
         "gate_verdict": gate.verdict,
         "nifty_ltp": nifty_ltp.get("ltp"),
         "realized_pnl_today": realized,
@@ -1469,7 +1576,7 @@ def _render_hero(view: dict[str, Any], settings: Settings | None, now: datetime)
 </div>
 <div class="command-cell">
 <p class="hero-eyebrow">Market Status</p>
-<div class="command-status"><span class="dot {session_dot}"></span>{_esc(session_label)}</div>
+<div class="command-status"><span class="dot {session_dot}" data-live-dot="market-session"></span><span data-live="market-session">{_esc(session_label)}</span></div>
 <p class="command-sub">Last update {now.strftime('%H:%M:%S')} IST</p>
 </div>
 <div class="command-cell">
@@ -1544,7 +1651,7 @@ def _render_topbar(view: dict[str, Any], settings: Settings | None, now: datetim
 <div class="topbar-scroll">
 <div class="topbar-brand"><span class="topbar-mark">N</span>NIFTY AI TRADER</div>
 <div class="topbar-item">{icon['health']}<span class="dot {verdict_dot}"></span>SYSTEM <span data-live="gate-verdict-compact">{_esc(gate.verdict)}</span></div>
-<div class="topbar-item">{icon['market']}<span class="dot {session_dot}"></span>{_esc(session_label)}</div>
+<div class="topbar-item">{icon['market']}<span class="dot {session_dot}" data-live-dot="market-session-compact"></span><span data-live="market-session-compact">{_esc(session_label)}</span></div>
 <div class="topbar-item">NIFTY <span class="mono" data-live="nifty-ltp-compact">{ltp_html}</span></div>
 <div class="topbar-item">P&amp;L <span class="mono {pnl_class}" data-live="total-pnl-compact">{total_pnl:+.2f}</span></div>
 <div class="topbar-item">{icon['risk']}RISK <span class="mono" data-live="risk-pct-compact">{risk_html}</span></div>
@@ -2007,6 +2114,8 @@ body {{
 .badge-no-trade {{ background: rgba(245,158,11,0.18); color: var(--amber); }}
 .badge-system {{ background: rgba(124,133,152,0.18); color: var(--muted); }}
 .badge-stale {{ background: rgba(245,158,11,0.18); color: var(--amber); }}
+.badge-disconnected {{ background: rgba(239,68,68,0.18); color: var(--fail); }}
+.badge-no-data {{ background: rgba(90,100,116,0.25); color: var(--muted); }}
 [data-live] {{ transition: opacity 0.2s ease; }}
 [data-live].is-stale {{ opacity: 0.6; }}
 [data-live].flash {{ animation: live-flash 0.4s ease; }}
@@ -2095,9 +2204,16 @@ body {{
   var initial = {candles_json};
   series.setData(initial);
   var lastTime = initial.length ? initial[initial.length - 1].time : null;
+  // Phase 2 Piece 11, Requirement D: a real in-flight guard -- a slow
+  // real /api/candles response must not overlap with the next real
+  // timer tick firing a second concurrent request.
+  var pollInFlight = false;
 
   function poll() {{
+    if (pollInFlight) return;
+    pollInFlight = true;
     fetch('{CANDLES_API_PATH}').then(function(r) {{ return r.json(); }}).then(function(candles) {{
+      pollInFlight = false;
       if (!candles.length) return;
       var last = candles[candles.length - 1];
       if (lastTime === null || last.time >= lastTime) {{
@@ -2107,10 +2223,11 @@ body {{
         series.update(last);
         lastTime = last.time;
       }}
-    }}).catch(function() {{}});
+    }}).catch(function() {{ pollInFlight = false; }});
   }}
-  setInterval(poll, {refresh_seconds * 1000});
+  var chartIntervalId = setInterval(poll, {refresh_seconds * 1000});
   window.addEventListener('resize', function() {{ chart.applyOptions({{ width: container.clientWidth }}); }});
+  window.addEventListener('pagehide', function() {{ clearInterval(chartIntervalId); }});
 }})();
 
 (function() {{
@@ -2157,31 +2274,79 @@ body {{
     return newValue > oldValue ? 'up' : 'down';
   }}
 
-  // Only the "health" tier (gate verdict, NIFTY LTP) rides the real
-  // DASHBOARD_REFRESH_SECONDS-cached view and can genuinely go stale --
-  // see build_live_state_payload's own docstring. The "fast" tier
-  // (P&L, position, events) is rebuilt fresh on every real poll, so it
-  // is never dimmed by the health tier's real cache age.
+  // Phase 2 Piece 11: explicit freshness/connection state -- Requirement
+  // E. Only the "health" tier (gate verdict, NIFTY LTP, market session,
+  // regime) rides the real DASHBOARD_REFRESH_SECONDS-cached view and can
+  // genuinely go stale -- see build_live_state_payload's own docstring.
+  // The "fast" tier (P&L, position, events) is rebuilt fresh on every
+  // real poll, so the SERVER can never report it as stale (see that
+  // function's own docstring for why) -- but the connection to the
+  // server itself can still genuinely fail, which is what
+  // DISCONNECTED represents, tracked here from real poll outcomes,
+  // never from whether the setInterval timer merely happens to be
+  // running.
+  var CONNECTION_STATE = {{ NO_DATA: 'no-data', LIVE: 'live', STALE: 'stale', DISCONNECTED: 'disconnected' }};
   var HEALTH_TIER_SELECTOR = '[data-live="nifty-ltp"], [data-live="nifty-ltp-compact"], [data-live="gate-verdict"], [data-live="gate-verdict-compact"]';
-  var lastHealthComputedAt = null;
+  var STALE_AFTER_SECONDS = {STALE_AFTER_SECONDS};
+  var DISCONNECT_AFTER_SECONDS = {DISCONNECT_AFTER_SECONDS};
+  // Seeded from the real, just-rendered server view -- the page itself
+  // IS a real, fresh response, so the connection state starts from that
+  // real evidence, never from an assumed/fabricated LIVE or a wrongly
+  // pessimistic NO DATA before the first client poll has even run.
+  var initialHealthComputedAt = {json.dumps(view.get("computed_at"))};
+  var lastHealthComputedAt = initialHealthComputedAt ? new Date(initialHealthComputedAt).getTime() : null;
+  var lastSuccessAt = Date.now();
+  var backendHasNoSettings = false;
+  var currentConnectionState = CONNECTION_STATE.LIVE;
 
-  function applyHealthStale(stale, ageSeconds) {{
-    document.querySelectorAll(HEALTH_TIER_SELECTOR).forEach(function(el) {{ el.classList.toggle('is-stale', stale); }});
-    var badge = document.getElementById('stale-badge');
-    if (!badge) return;
-    badge.hidden = !stale;
-    if (stale) badge.textContent = 'STALE · ' + Math.floor(ageSeconds) + 's';
+  function computeConnectionState() {{
+    if (backendHasNoSettings) return CONNECTION_STATE.NO_DATA;
+    if (lastSuccessAt === null) return CONNECTION_STATE.DISCONNECTED;
+    var secondsSinceSuccess = (Date.now() - lastSuccessAt) / 1000;
+    if (secondsSinceSuccess > DISCONNECT_AFTER_SECONDS) return CONNECTION_STATE.DISCONNECTED;
+    if (lastHealthComputedAt !== null && (Date.now() - lastHealthComputedAt) / 1000 > STALE_AFTER_SECONDS) {{
+      return CONNECTION_STATE.STALE;
+    }}
+    return CONNECTION_STATE.LIVE;
   }}
 
-  // Section 16: the STALE badge's own age must keep ticking between
-  // polls (real elapsed time), not just at the moment a poll happens to
-  // land -- a real 1s local tick against the last real health_computed_at,
-  // never a fabricated countdown.
-  setInterval(function() {{
-    if (lastHealthComputedAt === null) return;
-    var ageSeconds = (Date.now() - lastHealthComputedAt) / 1000;
-    applyHealthStale(ageSeconds > {STALE_AFTER_SECONDS}, ageSeconds);
-  }}, 1000);
+  // Section 16 (this piece's own predecessor)'s STALE badge, generalized
+  // into the fuller LIVE/STALE/DISCONNECTED/NO DATA state Requirement E
+  // asks for -- id="stale-badge" kept unchanged (existing tests assert
+  // its presence), its meaning widened rather than a second badge added.
+  function applyConnectionState() {{
+    currentConnectionState = computeConnectionState();
+    document.body.setAttribute('data-connection-state', currentConnectionState);
+    var dim = currentConnectionState === CONNECTION_STATE.STALE || currentConnectionState === CONNECTION_STATE.DISCONNECTED;
+    document.querySelectorAll(HEALTH_TIER_SELECTOR).forEach(function(el) {{ el.classList.toggle('is-stale', dim); }});
+    var badge = document.getElementById('stale-badge');
+    if (!badge) return;
+    if (currentConnectionState === CONNECTION_STATE.LIVE) {{
+      badge.hidden = true;
+      return;
+    }}
+    badge.hidden = false;
+    badge.className = 'badge ' + (
+      currentConnectionState === CONNECTION_STATE.DISCONNECTED ? 'badge-disconnected'
+      : currentConnectionState === CONNECTION_STATE.NO_DATA ? 'badge-no-data'
+      : 'badge-stale'
+    );
+    if (currentConnectionState === CONNECTION_STATE.DISCONNECTED) {{
+      badge.textContent = 'DISCONNECTED';
+    }} else if (currentConnectionState === CONNECTION_STATE.NO_DATA) {{
+      badge.textContent = 'NO DATA';
+    }} else {{
+      var ageSeconds = lastHealthComputedAt !== null ? Math.floor((Date.now() - lastHealthComputedAt) / 1000) : null;
+      badge.textContent = 'STALE' + (ageSeconds !== null ? ' · ' + ageSeconds + 's' : '');
+    }}
+  }}
+
+  // The badge's own displayed age (and a DISCONNECTED transition) must
+  // keep updating between polls (real elapsed time), not just at the
+  // moment a poll happens to land -- a real 1s local tick, never a
+  // fabricated countdown.
+  setInterval(applyConnectionState, 1000);
+  applyConnectionState();
 
   function prependEvents(events) {{
     var list = document.getElementById('live-event-list');
@@ -2212,15 +2377,41 @@ body {{
 
   function signedText(value) {{ return (value >= 0 ? '+' : '') + value.toFixed(2); }}
 
-  function poll() {{
-    fetch('{LIVE_STATE_API_PATH}').then(function(r) {{ return r.json(); }}).then(function(state) {{
-      if (!state || !state.health_computed_at) return;
-      lastHealthComputedAt = new Date(state.health_computed_at).getTime();
-      var healthAgeSeconds = (Date.now() - lastHealthComputedAt) / 1000;
-      applyHealthStale(healthAgeSeconds > {STALE_AFTER_SECONDS}, healthAgeSeconds);
-      // state.fast_computed_at is always ~now (no cache on this tier) --
-      // real, but not currently surfaced as a separate visible badge,
-      // since a fast-tier value is never stale enough to warn about.
+  function patchMarketSession(sessionLabel) {{
+    if (sessionLabel === null || sessionLabel === undefined) return;
+    document.querySelectorAll('[data-live="market-session"], [data-live="market-session-compact"]').forEach(function(el) {{
+      patchText(el, sessionLabel, null, null);
+    }});
+    var live = sessionLabel === 'MARKET OPEN';
+    document.querySelectorAll('[data-live-dot="market-session"], [data-live-dot="market-session-compact"]').forEach(function(el) {{
+      el.className = 'dot ' + (live ? 'dot-ok dot-live' : 'dot-unknown');
+    }});
+  }}
+
+  // Requirement A/D/G-5: the last real health/fast timestamp this page
+  // has actually APPLIED to the DOM -- a response reporting an older
+  // real timestamp than what's already on screen is real, but stale
+  // relative to what the viewer already sees, and must never overwrite
+  // newer, already-applied real data (out-of-order response handling).
+  var lastAppliedHealthComputedAt = lastHealthComputedAt;
+  var lastAppliedFastComputedAt = null;
+
+  // Requirement G-3/G-4: a payload with no `health_computed_at` at all
+  // (the real `settings is None` server shape) is honestly NO DATA --
+  // never silently ignored, never treated as a successful live update.
+  function applyLiveState(state) {{
+    if (!state || !state.health_computed_at) {{
+      backendHasNoSettings = true;
+      applyConnectionState();
+      return;
+    }}
+    backendHasNoSettings = false;
+
+    var healthComputedAtMs = new Date(state.health_computed_at).getTime();
+    var applyHealthTier = lastAppliedHealthComputedAt === null || healthComputedAtMs >= lastAppliedHealthComputedAt;
+    if (applyHealthTier) {{
+      lastAppliedHealthComputedAt = healthComputedAtMs;
+      lastHealthComputedAt = healthComputedAtMs;
 
       if (state.nifty_ltp !== null && state.nifty_ltp !== undefined) {{
         document.querySelectorAll('[data-live="nifty-ltp"], [data-live="nifty-ltp-compact"]').forEach(function(el) {{
@@ -2230,6 +2421,14 @@ body {{
       document.querySelectorAll('[data-live="gate-verdict"], [data-live="gate-verdict-compact"]').forEach(function(el) {{
         patchText(el, state.gate_verdict, null, null);
       }});
+      patchMarketSession(state.market_session);
+    }}
+
+    var fastComputedAtMs = state.fast_computed_at ? new Date(state.fast_computed_at).getTime() : healthComputedAtMs;
+    var applyFastTier = lastAppliedFastComputedAt === null || fastComputedAtMs >= lastAppliedFastComputedAt;
+    if (applyFastTier) {{
+      lastAppliedFastComputedAt = fastComputedAtMs;
+
       document.querySelectorAll('[data-live="realized-pnl"]').forEach(function(el) {{
         patchText(el, signedText(state.realized_pnl_today), state.realized_pnl_today >= 0 ? 'profit' : 'loss',
           numericDirection(el.textContent, state.realized_pnl_today));
@@ -2249,13 +2448,78 @@ body {{
         patchText(el, Math.round(pct) + '%', null, numericDirection(el.textContent, pct));
       }});
       prependEvents(state.events || []);
-    }}).catch(function() {{}});
+    }}
+
+    lastSuccessAt = Date.now();
+    applyConnectionState();
+  }}
+
+  // Requirement D: a real in-flight guard -- the timer never fires a
+  // second concurrent request while one is still outstanding, so a
+  // slow real response can never overlap with the next real poll.
+  var pollInFlight = false;
+
+  function poll() {{
+    if (pollInFlight) return;
+    pollInFlight = true;
+    fetch('{LIVE_STATE_API_PATH}').then(function(r) {{ return r.json(); }}).then(function(state) {{
+      pollInFlight = false;
+      applyLiveState(state);
+    }}).catch(function() {{
+      // Requirement D/G-4: a real fetch/network failure must never be
+      // silently swallowed into looking like nothing happened -- it
+      // degrades the connection state (and, once DISCONNECT_AFTER_
+      // SECONDS of real elapsed time with no success passes, the
+      // DISCONNECTED badge) rather than leaving stale data looking
+      // current.
+      pollInFlight = false;
+      applyConnectionState();
+    }});
   }}
 
   if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {{
     document.documentElement.classList.add('reduced-motion');
   }}
-  setInterval(poll, {LIVE_POLL_SECONDS * 1000});
+
+  // Requirement D: pause polling while the tab is hidden (real, unread
+  // responses serve no one and cost a real server-side DB read every
+  // time) and resume -- with an immediate real poll, not a wait for the
+  // next full interval -- when it becomes visible again; explicit
+  // cleanup on pagehide so no timer keeps firing after real navigation
+  // away from this page.
+  var liveStateIntervalId = null;
+
+  function startLiveStatePolling() {{
+    if (liveStateIntervalId !== null) return;
+    poll();
+    liveStateIntervalId = setInterval(poll, {LIVE_POLL_SECONDS * 1000});
+  }}
+
+  function stopLiveStatePolling() {{
+    if (liveStateIntervalId === null) return;
+    clearInterval(liveStateIntervalId);
+    liveStateIntervalId = null;
+  }}
+
+  document.addEventListener('visibilitychange', function() {{
+    if (document.hidden) {{ stopLiveStatePolling(); }} else {{ startLiveStatePolling(); }}
+  }});
+  window.addEventListener('pagehide', stopLiveStatePolling);
+  startLiveStatePolling();
+
+  // Test-only hooks (Playwright-driven, tests/test_dashboard_browser.py)
+  // -- never referenced by any real production code path. Lets a real
+  // browser test call/inspect this real polling logic directly and
+  // deterministically, instead of waiting on real setInterval timing
+  // (which would make tests slow and flaky).
+  window.__dashboardLiveState = {{
+    poll: poll,
+    applyLiveState: applyLiveState,
+    getConnectionState: function() {{ return currentConnectionState; }},
+    isPollInFlight: function() {{ return pollInFlight; }},
+    stopPolling: stopLiveStatePolling,
+    startPolling: startLiveStatePolling,
+  }};
 }})();
 
 (function() {{
@@ -2374,6 +2638,7 @@ def _make_handler(database: Database, settings: Settings | None = None) -> type[
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self._send_no_cache_headers()
             self.end_headers()
             self.wfile.write(body)
 
@@ -2382,8 +2647,22 @@ def _make_handler(database: Database, settings: Settings | None = None) -> type[
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            self._send_no_cache_headers()
             self.end_headers()
             self.wfile.write(body)
+
+        def _send_no_cache_headers(self) -> None:
+            # Phase 2 Piece 11: every dynamic route (/, /dashboard, /live,
+            # /api/candles, /api/live-state) reflects real, changing
+            # backend state -- a browser or intermediary proxy applying
+            # its own heuristic caching to any of these could silently
+            # serve an old response as if it were current, exactly the
+            # staleness ambiguity this piece exists to remove. Deliberately
+            # NOT applied to /static/fonts/... (its own long, immutable
+            # Cache-Control above is correct and unrelated -- real,
+            # version-pinned, content-addressed-by-filename binary assets).
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.send_header("Pragma", "no-cache")
 
         def log_message(self, format: str, *args: Any) -> None:
             pass
