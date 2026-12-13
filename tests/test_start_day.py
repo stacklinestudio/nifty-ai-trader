@@ -10,13 +10,47 @@ from __future__ import annotations
 from datetime import date
 from typing import ClassVar
 
+import pytest
+
 import main
 from config import Settings
 from data.calendar import NseCalendar
 from monitoring.system_health_gate import GateCheck, GateReport
+from reports import day_session_report
 
 _A_REAL_TRADING_DAY = date(2026, 9, 8)  # a real Tuesday
 _A_REAL_NON_TRADING_DAY = date(2026, 9, 6)  # a real Sunday
+
+
+class _SilentReportNotifier:
+    """Stand-in for reports.day_session_report's own Discord/Telegram
+    notifiers -- records nothing, sends nothing."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        pass
+
+    def send_message(self, *args, **kwargs) -> bool:
+        return True
+
+
+@pytest.fixture(autouse=True)
+def _isolate_day_session_report(tmp_path, monkeypatch):
+    """Safety isolation for every test in this module. start_day's real
+    default report_generator (generate_and_notify_day_report) writes to
+    the module-level REPORTS_DIR ("reports/generated", relative to the
+    repo root) and notifies via reports.day_session_report's OWN
+    DiscordNotifier/TelegramNotifier -- not main's, which
+    _patch_notifiers covers. Without this fixture, any test here that
+    reaches the report step with today=2026-09-08 overwrites the real
+    reports/generated/day_2026-09-08_live_session_report.md, and when
+    this file runs on its own (main imported before config, so
+    .env.local's real credentials land in Settings' defaults) sends a
+    real "Live session report saved" Discord/Telegram message."""
+    report_dir = tmp_path / "isolated_reports" / "generated"
+    monkeypatch.setattr(day_session_report, "REPORTS_DIR", report_dir)
+    monkeypatch.setattr(day_session_report, "DiscordNotifier", _SilentReportNotifier)
+    monkeypatch.setattr(day_session_report, "TelegramNotifier", _SilentReportNotifier)
+    return report_dir
 
 
 def _gate(verdict: str, kite_status: str = "OK", kite_detail: str = "real session valid") -> GateReport:
@@ -260,7 +294,9 @@ def test_capture_is_skipped_not_started_on_a_real_non_trading_day(tmp_path, monk
     assert len(scheduler_runner.calls) == 1
 
 
-def test_the_real_capture_thread_is_joined_before_start_day_returns(tmp_path, monkeypatch):
+def test_the_real_capture_thread_is_joined_before_start_day_returns(
+    tmp_path, monkeypatch, _isolate_day_session_report
+):
     """The real bug found by actually running this end to end: a
     background daemon capture thread must never be silently killed by
     start_day returning first once the scheduler finishes."""
@@ -287,6 +323,11 @@ def test_the_real_capture_thread_is_joined_before_start_day_returns(tmp_path, mo
     )
 
     assert fake_thread.joined is True
+    # The report this run generates lands in the isolated temp dir,
+    # never the real reports/generated/.
+    isolated_report = _isolate_day_session_report / "day_2026-09-08_live_session_report.md"
+    assert isolated_report.exists()
+    assert day_session_report.REPORTS_DIR == _isolate_day_session_report
 
 
 def test_the_real_dashboard_is_reachable_before_a_real_kite_login_even_completes(tmp_path, monkeypatch):
