@@ -15,7 +15,7 @@ import requests
 from ai.prompts import NEWS_CLASSIFICATION
 from ai.router import AIRouter
 from config import IST
-from data.news import NewsItem, Sentiment
+from data.news import CLASSIFICATION_SOURCE_AI, CLASSIFICATION_SOURCE_KEYWORD, NewsItem, Sentiment
 from monitoring.logger import configure_logger
 
 logger = configure_logger(__name__)
@@ -176,8 +176,10 @@ def fetch_recent_news(ai_router: AIRouter | None = None, feeds: dict[str, str] |
     for i, raw in enumerate(raw_headlines):
         if classifications is not None:
             sentiment, confidence, relevance = classifications[i]
+            classification_source = CLASSIFICATION_SOURCE_AI
         else:
             sentiment, confidence, relevance = _classify_headline_keywords(raw["title"])
+            classification_source = CLASSIFICATION_SOURCE_KEYWORD
         items.append(
             NewsItem(
                 timestamp=raw["timestamp"] or datetime.now(IST),
@@ -186,6 +188,7 @@ def fetch_recent_news(ai_router: AIRouter | None = None, feeds: dict[str, str] |
                 relevance=relevance,
                 sentiment=sentiment,
                 confidence=confidence,
+                classification_source=classification_source,
             )
         )
     return items

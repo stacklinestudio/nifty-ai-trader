@@ -282,6 +282,8 @@ def build_market_state_snapshot(
                 "relevance": n.relevance,
                 "sentiment": n.sentiment,
                 "confidence": n.confidence,
+                # Phase 2 Piece 16 Part 0: AI vs KEYWORD classifier provenance.
+                "classification_source": getattr(n, "classification_source", "UNKNOWN"),
             }
             for n in news_items
         ),

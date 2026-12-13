@@ -6,6 +6,15 @@ from typing import Literal
 
 Sentiment = Literal["POSITIVE", "NEGATIVE", "NEUTRAL", "UNKNOWN"]
 
+# Phase 2 Piece 16 Part 0: which classifier produced `sentiment`. AI and
+# keyword classifications can carry the same `confidence` (0.6 = AI, and
+# also = a two-keyword match), so without this field the two were
+# indistinguishable after the fact. Trailing + defaulted: every existing
+# positional NewsItem(...) construction keeps working unchanged.
+CLASSIFICATION_SOURCE_AI = "AI"
+CLASSIFICATION_SOURCE_KEYWORD = "KEYWORD"
+CLASSIFICATION_SOURCE_UNKNOWN = "UNKNOWN"
+
 
 @dataclass(frozen=True)
 class NewsItem:
@@ -15,6 +24,7 @@ class NewsItem:
     relevance: float
     sentiment: Sentiment
     confidence: float
+    classification_source: str = CLASSIFICATION_SOURCE_UNKNOWN
 
 
 def aggregate_sentiment(items: list[NewsItem]) -> float:

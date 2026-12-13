@@ -30,6 +30,7 @@ from data.instrument_archive import ARCHIVE_DIR, real_archive_status, real_gap_c
 from integrations.discord import DiscordNotifier, webhooks_by_category_from_settings
 from integrations.telegram import TelegramNotifier
 from learning.memory import MemoryStore
+from learning.score_component_quality import component_limitations
 from monitoring.logger import configure_logger
 from monitoring.system_health_gate import check_option_tick_capture
 from storage.database import Database
@@ -139,19 +140,34 @@ def build_day_session_report(database: Database, settings: Settings, today: date
         a("")
         a(
             "| Time (IST) | Setup | Dir | Regime | Confidence | Technical | Opening | Volume | "
-            "Option Flow | Global | News | Risk Pen. | Data % | Cleared Threshold |"
+            "Option Flow | Global | News (alignment vs candidate direction) | News Sentiment | "
+            "Risk Pen. | Data % | Cleared Threshold |"
         )
-        a("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+        a("|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---|")
         for s in today_signals:
             a(
                 f"| {_fmt_time(s['timestamp'])} | {s['setup_type']} | {s['direction']} | {s['regime']} | "
                 f"{s['confidence']:.1f} | {s['technical_score']:.1f} | {s['opening_score']:.1f} | "
                 f"{s['volume_score']:.1f} | {s['option_score']:.1f} | {s['global_score']:.2f} | "
-                f"{s['news_score']:.1f} | {s['risk_penalty']:.1f} | {s['data_completeness']:.0f} | "
+                f"{s['news_score']:.1f} | {s.get('news_direction') or 'n/a'} | "
+                f"{s['risk_penalty']:.1f} | {s['data_completeness']:.0f} | "
                 f"{'YES' if s.get('cleared_threshold') else 'no'} |"
             )
         a("")
         a(f"{len(today_signals)} rows total, all real, all today, sorted chronologically.")
+        a("")
+        a(
+            "News/Global columns are the sentiment's ALIGNMENT with the candidate direction "
+            "(BULLISH news on a PUT candidate scores negative), not the sentiment itself; "
+            "the News Sentiment column is the sentiment label."
+        )
+        limitations = component_limitations(today_signals)
+        if limitations:
+            a("")
+            a("**Score-component data quality** (limitations on any finding that depends on these):")
+            a("")
+            for text in limitations:
+                a(f"- {text}")
     a("")
     a("---")
     a("")

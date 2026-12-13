@@ -38,9 +38,10 @@ now persists and retrieves via storage.database.Database.save_option_
 chain_snapshot/latest_option_chain_snapshot (reusing the schema's
 pre-existing, previously-unused `snapshots` table) -- the mechanism a
 fresh-process-per-day live deployment needs to carry state across days.
-`global_score`/`news` remain real wiring over still-empty real data --
-Brief 5 researched, but deliberately did not pick or wire, a live
-external source for either (see the accompanying report's Part C).
+`global_score`/`news` were real wiring over empty data at Brief 5; since
+Brief 8, main.py's live path supplies real data to both (yfinance global
+snapshot, RSS headlines) -- see KNOWN_GAPS below for what that data has
+actually looked like (Phase 2 Piece 16 Part 0 investigation).
 
 Brief 7 built real detection for 5 setup types designed in the original
 spec but never implemented beyond OPENING_RANGE_BREAKOUT: VWAP_BREAKOUT,
@@ -167,7 +168,7 @@ ALL_DAY_SETUPS = frozenset(
 # real computation -- but that does not mean all 7 have real DATA on every
 # day. As of Brief 5, `volume` and `option` also have a real live DATA path
 # (see module docstring); `global_score`/`news` remain wiring over
-# still-empty real data, both explicit/logged, never fabricated:
+# real data whose observed contribution is near-constant (see below):
 KNOWN_GAPS = (
     "option",  # _option_score is real whenever a previous option-chain
     #             snapshot exists -- main.py's live path now persists and
@@ -179,21 +180,26 @@ KNOWN_GAPS = (
     #             (option_quotes_by_day) -- neither is a bug, both are the
     #             same honest "no real data yet" state this system always
     #             surfaces rather than fabricating.
-    "global_score",  # _global_score correctly computes from whatever
-    #                   context["global_context"] holds, but
-    #                   data/global_market.py::GlobalMarketProvider.snapshot()
-    #                   has no live provider implementation, and
-    #                   build_live_context always passes global_context=[] --
-    #                   so this is real wiring over still-empty real data.
-    #                   Brief 5 researched real provider options (see the
-    #                   accompanying report's Part C) but deliberately did
-    #                   not pick one or wire it in.
-    "news",  # same shape as global_score: _news_score is real, but
-    #           build_live_context always passes news_items=[] since no live
-    #           news source is wired -- see NewsAgent's own docstring, which
-    #           already handles real news correctly whenever it's supplied.
-    #           Same Brief 5 Part C research-not-wired treatment as
-    #           global_score.
+    "global_score",  # Comment corrected in Phase 2 Piece 16 Part 0 (was:
+    #                   "build_live_context always passes global_context=[]"
+    #                   -- stale since Brief 8). main.py's live path passes a
+    #                   real YFinanceGlobalMarketProvider snapshot, and all
+    #                   267 real signals (2026-09-07/08) had global data.
+    #                   But GlobalResearchAgent uses the average percent move
+    #                   as its confidence, so global_score stayed within
+    #                   -0.32..+0.26 (of an 80 ceiling) and contributed a
+    #                   near-constant ~5.0 points: effectively no signal.
+    #                   RECOMMENDATION ONLY, deliberately not changed: any
+    #                   rescaling changes how future signals are scored and
+    #                   must go through experiment -> backtest -> walk-forward
+    #                   -> human approval, not be made as a side effect.
+    "news",  # Comment corrected in Phase 2 Piece 16 Part 0 (was: "always
+    #           passes news_items=[]" -- stale since Brief 8). main.py's live
+    #           path passes real RSS headlines (data/rss_news.py); all 267
+    #           real signals had news items. Aggregate sentiment stayed within
+    #           +/-0.1 (NEUTRAL, 0.0) on 259 and was +0.16 (BULLISH) on 8 PUT
+    #           candidates, correctly scored -16.0 by _alignment_score. Even
+    #           at its ceiling (40) news moves confidence by at most +/-1.0.
 )
 
 
@@ -418,8 +424,8 @@ def _global_score(context: dict[str, Any], regime_direction: str) -> tuple[float
     """Reuses GlobalResearchAgent directly rather than reimplementing its
     averaging logic. Real whenever context["global_context"] holds real
     ContextValue entries; 0.0/"UNKNOWN" (GlobalResearchAgent's own,
-    unmodified fail-closed behavior) when it's empty -- currently always,
-    since no live global-market provider is wired (KNOWN_GAPS)."""
+    unmodified fail-closed behavior) when it's empty. main.py's live path
+    supplies a real snapshot; see KNOWN_GAPS for its observed magnitude."""
     review = GlobalResearchAgent().run({"global_context": context.get("global_context", [])})
     direction = review.data.get("global_direction", "UNKNOWN")
     return _alignment_score(direction, regime_direction, review.confidence), direction
@@ -430,8 +436,8 @@ def _news_score(context: dict[str, Any], regime_direction: str) -> tuple[float, 
     Brief 3 Part C already fixed (data.news.aggregate_sentiment), not a
     second implementation. Real whenever context["news_items"] holds real
     NewsItem entries; 0.0/"UNKNOWN" (NewsAgent's own fail-closed behavior)
-    when it's empty -- currently always, since no live news source is
-    wired here (KNOWN_GAPS). This is separate from SignalHunterAgent's own
+    when it's empty. main.py's live path supplies real RSS headlines; see
+    KNOWN_GAPS for what they have produced so far. This is separate from SignalHunterAgent's own
     ±5%-capped news nudge, which only ever applies after a candidate
     already exists; this is what lets news evidence affect whether one
     forms in the first place.

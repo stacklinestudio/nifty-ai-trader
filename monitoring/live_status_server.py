@@ -718,6 +718,7 @@ def build_dashboard_view(
     signals = database.recent_signals(limit=1000)
     todays_signals = [s for s in signals if _is_same_real_day(s.get("timestamp"), today)]
     latest_signal = todays_signals[-1] if todays_signals else None
+    score_component_limitations = _score_component_limitations(todays_signals)
 
     memory = MemoryStore(settings.database_path)
     ev_estimate = None
@@ -744,6 +745,8 @@ def build_dashboard_view(
         "candles_source": csv_path.name if csv_path else None,
         "latest_signal": latest_signal,
         "latest_signal_timestamp": latest_signal.get("timestamp") if latest_signal else None,
+        "score_component_limitations": score_component_limitations,
+        "score_component_signal_count": len(todays_signals),
         "ev_estimate": ev_estimate,
         "pipeline": pipeline,
         "position": pnl_view["position"],
@@ -881,7 +884,7 @@ _SEVEN_COMPONENTS = (
     ("volume_score", "Volume"),
     ("option_score", "Option flow"),
     ("global_score", "Global"),
-    ("news_score", "News"),
+    ("news_score", "News (alignment vs candidate direction)"),
     ("risk_penalty", "Risk penalty"),
 )
 
@@ -1118,6 +1121,42 @@ def _render_intelligence_section(view: dict[str, Any]) -> str:
 """
 
 
+def _score_component_limitations(todays_signals: list[dict[str, Any]]) -> list[str]:
+    """Phase 2 Piece 16 Part 0: data-quality flags over the score
+    components of the signals this view ALREADY read (no new query, no
+    probe). Never raises -- a bug here must never break the dashboard."""
+    try:
+        from learning.score_component_quality import component_limitations
+
+        return component_limitations(todays_signals)
+    except Exception as exc:  # noqa: BLE001 - presentation-only; the dashboard must keep rendering.
+        from monitoring.logger import configure_logger
+
+        configure_logger(__name__).warning("score_component_quality_failed error=%s", exc)
+        return []
+
+
+def _render_score_quality_html(view: dict[str, Any], signal: dict[str, Any]) -> str:
+    """Additive Part 0 text under the Score attribution bars: the news
+    and global SENTIMENT direction shown separately from their ALIGNMENT
+    score, plus any component data-quality flags for today's signals."""
+    sentiment = (
+        f'<p class="label">News sentiment direction: {_esc(signal.get("news_direction") or "not recorded")}'
+        f' &middot; Global sentiment direction: {_esc(signal.get("global_direction") or "not recorded")}'
+        " (the News/Global bars are alignment with the candidate direction, not sentiment)</p>"
+    )
+    limitations = view.get("score_component_limitations") or []
+    if not limitations:
+        return sentiment
+    items = "".join(f"<li>{_esc(text)}</li>" for text in limitations)
+    count = view.get("score_component_signal_count", 0)
+    return (
+        sentiment
+        + f'<p class="label">Data quality ({count} signal(s) today) &mdash; limitations on any finding using these:</p>'
+        + f'<ul class="data-quality">{items}</ul>'
+    )
+
+
 def _render_candidate_section(view: dict[str, Any]) -> str:
     signal = view["latest_signal"]
     if signal is None:
@@ -1159,6 +1198,7 @@ def _render_candidate_section(view: dict[str, Any]) -> str:
 </div>
 <p class="label">Score attribution</p>
 {''.join(bars)}
+{_render_score_quality_html(view, signal)}
 </section>
 """
 
