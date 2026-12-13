@@ -66,6 +66,13 @@ class Settings:
     ai_provider: str = os.getenv("AI_PROVIDER", "unavailable")
     ai_model: str = os.getenv("AI_MODEL", "claude-haiku-4-5-20251001")
     anthropic_api_key: str = os.getenv("ANTHROPIC_API_KEY", "")
+    # Phase 2 Piece 17: OPTIONAL secondary reviewer for the research-only
+    # `learning-multi-review` command. Blank by default (no reviewer ->
+    # role-differentiated single-model review). Never used for trading,
+    # never substitutes for the primary provider/model above.
+    reviewer_provider: str = os.getenv("REVIEWER_PROVIDER", "")
+    reviewer_model: str = os.getenv("REVIEWER_MODEL", "")
+    reviewer_api_key: str = os.getenv("REVIEWER_API_KEY", "")
     # Brief 10: independent of entry_scan_interval_seconds -- global market
     # conditions and news don't meaningfully change minute to minute, unlike
     # price-based setup detection, which correctly does re-run every scan.

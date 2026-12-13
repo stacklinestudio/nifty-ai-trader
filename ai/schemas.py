@@ -13,6 +13,9 @@ class AIAnalysis:
     evidence: tuple[str, ...] = ()
     risks: tuple[str, ...] = ()
     source_facts: dict[str, Any] = field(default_factory=dict)
+    # Phase 2 Piece 17 (additive, optional): provider-reported token usage,
+    # e.g. {"input_tokens": 42, "output_tokens": 58}; None when unknown.
+    usage: dict[str, int] | None = None
 
     def validate(self) -> None:
         if not isinstance(self.summary, str) or len(self.summary) > 5000:

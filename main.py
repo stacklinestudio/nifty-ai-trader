@@ -24,7 +24,7 @@ from typing import Any
 import pandas as pd
 
 from agents.orchestrator import Orchestrator
-from ai.provider import build_ai_provider
+from ai.provider import build_ai_provider, build_reviewer_provider
 from ai.router import AIRouter
 from backtest.daily_backtest import run_daily_backtest
 from backtest.daily_backtest_report import write_daily_backtest_report
@@ -57,6 +57,7 @@ from learning.improvement_proposals import (
 )
 from learning.learning_analysis import ReadOnlyLearningStore, run_learning_analysis
 from learning.memory import MemoryStore
+from learning.multi_model_review import run_multi_review
 from learning.promotion_evidence_types import PROMOTION_EVALUATION_MEMORY_TYPE
 from monitoring.health import check_health, system_health
 from monitoring.live_status_server import (
@@ -756,6 +757,23 @@ def learning_analysis_summary(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def run_multi_review_command(
+    settings: Settings, proposal_id: str, *, supervisor_narrative: bool = False, record: bool = False,
+) -> dict[str, Any]:
+    """Phase 2 Piece 17: the `learning-multi-review` body. The primary
+    router is the unchanged primary provider; an optional secondary
+    reviewer is used only if configured -- never as a primary substitute."""
+    reviewer = build_reviewer_provider(settings)
+    writer = MemoryStore(settings.database_path) if record else None
+    return run_multi_review(
+        writer or ReadOnlyLearningStore(Path(settings.database_path)), proposal_id,
+        primary_router=AIRouter(build_ai_provider(settings)),
+        reviewer_router=AIRouter(reviewer) if reviewer is not None else None,
+        now=datetime.datetime.now(IST), supervisor_narrative=supervisor_narrative, writer=writer,
+        secrets=(settings.anthropic_api_key, settings.reviewer_api_key),
+    )
+
+
 def review_learning_proposal(
     settings: Settings, proposal_id: str, *, reviewer: str, action: str, reason: str | None = None
 ) -> dict[str, Any]:
@@ -827,6 +845,14 @@ def main() -> int:
     review_command.add_argument("--reviewer", required=True)
     review_command.add_argument("--action", required=True, choices=("accept", "reject", "insufficient-evidence"))
     review_command.add_argument("--reason", default=None)
+    # Phase 2 Piece 17: research-only multi-model review of a recorded
+    # proposal. Makes paid AI calls, so it refuses to run without --ai.
+    multi_review_command = sub.add_parser("learning-multi-review")
+    multi_review_command.add_argument("--proposal-id", required=True)
+    multi_review_command.add_argument("--ai", action="store_true", help="required opt-in: makes up to 3 model calls")
+    multi_review_command.add_argument("--supervisor-narrative", action="store_true",
+                                      help="add the optional 4th call (narrative only)")
+    multi_review_command.add_argument("--record", action="store_true", help="persist append-only review records")
     for name in (
         "health",
         "health-gate",
@@ -915,6 +941,16 @@ def main() -> int:
             Path(args.output).parent.mkdir(parents=True, exist_ok=True)
             Path(args.output).write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
         print(text)
+        return 0
+    if args.command == "learning-multi-review":
+        if not args.ai:
+            parser.error("learning-multi-review makes paid AI calls; pass --ai to opt in")
+        result = run_multi_review_command(
+            settings, args.proposal_id, supervisor_narrative=args.supervisor_narrative, record=args.record,
+        )
+        print(json.dumps({"run_id": result["run_id"], "calls_used": result["calls_used"],
+                          "report": result["report"], "supervisor": result["supervisor"],
+                          "recorded": result["recorded"]}, indent=2, default=str))
         return 0
     if args.command == "learning-proposal-review":
         record = review_learning_proposal(

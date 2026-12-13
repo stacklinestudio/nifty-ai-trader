@@ -80,6 +80,7 @@ def _run(settings, capture, **kw):
 
 
 class FakeClaude:
+    provider_id = "anthropic"  # stands in for AnthropicProvider (Piece 17 independence identity)
     model = "claude-haiku-4-5-20251001"
 
     def __init__(self, structured: dict | None = None):

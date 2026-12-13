@@ -19,8 +19,21 @@ class AIProvider(Protocol):
     def analyze(self, task: str, facts: dict) -> AIAnalysis: ...
 
 
+def provider_identity(provider: object) -> str:
+    """Phase 2 Piece 17: a stable VENDOR identity for independence checks --
+    the provider's declared `provider_id`, else its class name. Never the
+    API key, never anything secret."""
+    return str(getattr(provider, "provider_id", None) or type(provider).__name__)
+
+
+# Known class names -> vendor id, for records written before provider_id existed.
+KNOWN_PROVIDER_IDS = {"AnthropicProvider": "anthropic", "UnavailableProvider": "unavailable"}
+
+
 class UnavailableProvider:
     """Safe default that makes unavailable AI explicit rather than fabricating insight."""
+
+    provider_id = "unavailable"
 
     def analyze(self, task: str, facts: dict) -> AIAnalysis:
         return AIAnalysis(
@@ -60,6 +73,8 @@ class AnthropicProvider:
     this class never silently returns a fabricated/placeholder analysis
     to paper over a real failure.
     """
+
+    provider_id = "anthropic"
 
     def __init__(self, api_key: str, model: str) -> None:
         self.api_key = api_key
@@ -104,7 +119,18 @@ class AnthropicProvider:
             confidence=max(0.0, min(100.0, confidence)),
             risks=risks,
             source_facts={"task": task, "fact_count": len(facts), "structured": structured},
+            usage=_usage(body),
         )
+
+
+def _usage(body: dict[str, Any]) -> dict[str, int] | None:
+    """Phase 2 Piece 17: the API response's own token counts, previously
+    discarded -- only the two integer counters, nothing else."""
+    usage = body.get("usage") if isinstance(body, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    out = {k: usage[k] for k in ("input_tokens", "output_tokens") if isinstance(usage.get(k), int)}
+    return out or None
 
 
 def _parse_json_response(text: str) -> dict[str, Any]:
@@ -119,6 +145,22 @@ def _parse_json_response(text: str) -> dict[str, Any]:
         stripped = stripped.removeprefix("json")
         stripped = stripped.strip()
     return json.loads(stripped)
+
+
+def build_reviewer_provider(settings: Settings) -> AIProvider | None:
+    """Phase 2 Piece 17: the OPTIONAL secondary reviewer for the research-
+    only multi-review command. Only an Anthropic-API reviewer (a different
+    Claude model, same `requests` adapter, testable offline) is supported;
+    any other configuration returns None (no reviewer) -- never a guess,
+    and never a substitute for the primary provider, which is built only
+    by build_ai_provider below and is unaffected by anything here."""
+    if (
+        settings.reviewer_provider == "anthropic"
+        and settings.reviewer_api_key
+        and settings.reviewer_model
+    ):
+        return AnthropicProvider(settings.reviewer_api_key, settings.reviewer_model)
+    return None
 
 
 def build_ai_provider(settings: Settings) -> AIProvider:

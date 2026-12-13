@@ -39,6 +39,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from ai.provider import provider_identity
 from ai.router import AIRouter
 from evidence.ai_evidence import record_ai_evidence
 from knowledge.research_context import frame_untrusted_text
@@ -242,8 +243,10 @@ def run_learning_analysis(
             sufficient = any(classes[c]["data_sufficiency"] == STRENGTH_EXPLORATORY for c in classes)
             structured = (result.source_facts or {}).get("structured") if result is not None else None
             parsed = parse_learning_response(structured, known_pattern_ids=known, data_sufficient=sufficient)
+            parsed["provider_id"] = provider_identity(ai_router.provider)
             ai_summary.update(
                 context_id=facts["context_id"], available=evidence.available, error=evidence.error,
+                provider_id=provider_identity(ai_router.provider),
                 provider=evidence.provider, model=evidence.model, ai_evidence_id=evidence.ai_evidence_id,
                 proposals_parsed=len(parsed["proposals"]), answers=parsed["answers"],
                 unsupported_numeric_claims=parsed["unsupported_numeric_claims"],
@@ -316,6 +319,8 @@ def _record(writer, analysis, archive, evidence, parsed, now, create_experiments
             }
             provenance = {
                 "ai_provider": evidence.provider if evidence else None,
+                # Phase 2 Piece 17: vendor identity for independence checks.
+                "ai_provider_id": (parsed or {}).get("provider_id"),
                 "ai_model": evidence.model if evidence else None,
                 "ai_evidence_id": evidence.ai_evidence_id if evidence else None,
                 "learning_context_id": (evidence.knowledge_context or {}).get("context_id") if evidence else None,
