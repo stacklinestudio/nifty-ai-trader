@@ -36,6 +36,8 @@ value: "ai_evidence".
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -47,6 +49,23 @@ from learning.memory import MemoryStore
 
 AI_EVIDENCE_MEMORY_TYPE = "ai_evidence"
 UNAVAILABLE_PROVIDER_NAME = "UnavailableProvider"
+
+# Phase 2 Piece 15: explicit status for a call that never requested
+# historical knowledge context at all (every call site except the
+# knowledge-enabled hypothesis path) -- so a no-knowledge call is always
+# distinguishable from POPULATED / EMPTY / UNAVAILABLE ones.
+KNOWLEDGE_CONTEXT_NOT_REQUESTED = "NOT_REQUESTED"
+
+
+def compute_input_hash(task: str, facts: dict[str, Any]) -> str | None:
+    """SHA-256 of the exact (task, facts) pair handed to the router --
+    deterministic (sorted keys). None (never a guess) if the facts
+    cannot be serialized."""
+    try:
+        material = json.dumps({"task": task, "facts": facts}, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        return None
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -65,6 +84,11 @@ class AIEvidence:
     advisory: bool  # always True -- see module docstring
     available: bool
     error: str | None
+    # Phase 2 Piece 15 (additive, defaulted): a REFERENCE to the
+    # historical knowledge context used -- ids, hashes, counts, status;
+    # never the note bodies -- and the hash of the exact model input.
+    knowledge_context: dict[str, Any] | None = None
+    input_hash: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -82,6 +106,11 @@ class AIEvidence:
             "advisory": self.advisory,
             "available": self.available,
             "error": self.error,
+            "knowledge_context_status": (
+                self.knowledge_context.get("status") if self.knowledge_context else KNOWLEDGE_CONTEXT_NOT_REQUESTED
+            ),
+            "knowledge_context": self.knowledge_context,
+            "input_hash": self.input_hash,
         }
 
 
@@ -93,6 +122,7 @@ def build_ai_evidence(
     correlation_id: str | None = None,
     hypothesis_id: str | None = None,
     prediction: dict[str, Any] | None = None,
+    knowledge_context: dict[str, Any] | None = None,
 ) -> tuple[AIAnalysis | None, AIEvidence]:
     """Calls the real `router.analyze(task, facts)` exactly once and
     reports what genuinely happened:
@@ -117,6 +147,7 @@ def build_ai_evidence(
     provider_name = type(provider).__name__
     model = getattr(provider, "model", None)
     is_configured = provider_name != UNAVAILABLE_PROVIDER_NAME
+    input_hash = compute_input_hash(task, facts)
 
     try:
         analysis = router.analyze(task, facts)
@@ -136,6 +167,8 @@ def build_ai_evidence(
             advisory=True,
             available=False,
             error=f"{type(exc).__name__}: {exc}",
+            knowledge_context=knowledge_context,
+            input_hash=input_hash,
         )
         return None, evidence
 
@@ -159,6 +192,8 @@ def build_ai_evidence(
         advisory=True,
         available=is_configured,
         error=None if is_configured else "AI provider not configured (UnavailableProvider fallback)",
+        knowledge_context=knowledge_context,
+        input_hash=input_hash,
     )
     return analysis, evidence
 

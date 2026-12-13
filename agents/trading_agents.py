@@ -8,7 +8,12 @@ from typing import Any
 
 from agents.base import BaseAgent
 from agents.contracts import AgentResult, Decision, TradeCandidate, TradeThesis, Validation
-from ai.prompts import POST_TRADE_EXPLANATION, POST_TRADE_HYPOTHESIS, POST_TRADE_LESSON
+from ai.prompts import (
+    POST_TRADE_EXPLANATION,
+    POST_TRADE_HYPOTHESIS,
+    POST_TRADE_HYPOTHESIS_WITH_KNOWLEDGE,
+    POST_TRADE_LESSON,
+)
 from ai.router import AIRouter
 from config import IST, Settings
 from data.option_chain import OptionQuote
@@ -19,6 +24,17 @@ from evidence.decision_artifact import (
     record_decision_artifact_correction,
 )
 from intelligence.oi_buildup import detect_buildup
+from knowledge.research_context import (
+    CONTEXT_STATUS_POPULATED,
+    KnowledgeResearchContext,
+    unavailable_knowledge_context,
+)
+from knowledge.research_retrieval import (
+    RETRIEVAL_VERSION,
+    ResearchRetrievalQuery,
+    build_context_from_memory,
+)
+from knowledge.schema import INDEX_VERSION
 from learning.experiment_manager import Experiment, create_experiment
 from learning.hypothesis import HypothesisCondition, evaluate_hypothesis, parse_hypothesis_condition
 from learning.learning_event import build_learning_event, record_learning_event
@@ -33,6 +49,10 @@ from risk.trade_limits import DailyLimits
 from strategy.option_selector import OptionSelector
 
 logger = configure_logger(__name__)
+
+# Phase 2 Piece 15: the one facts key historical knowledge is carried
+# under -- only ever on the POST_TRADE_HYPOTHESIS_WITH_KNOWLEDGE task.
+HISTORICAL_KNOWLEDGE_FACTS_KEY = "historical_knowledge_context"
 
 
 def result(name: str, confidence: float, evidence: tuple[str, ...], **data: Any) -> AgentResult:
@@ -333,6 +353,13 @@ class PostTradeAgent(BaseAgent):
         hold_seconds = context.get("hold_seconds")
         hypothesis = f"{setup_type} exiting via {exit_reason} produced {outcome} (pnl={pnl})."
         review_context_facts = context.get("trade_review_context")
+        # Phase 2 Piece 15: the research as-of cut-off, captured BEFORE
+        # this close's own canonical "trade"/"experiment" records are
+        # written below. Knowledge retrieval keeps only records persisted
+        # strictly before this instant, so this trade's own outcome (and
+        # anything exported because of this close) can never leak into
+        # its own hypothesis context. Close-persistence timing unchanged.
+        research_as_of = datetime.now(IST)
 
         # Phase 2 Piece 5, Requirement 2: when the real decision-ledger/
         # candidate/execution context is available, record_trade is called
@@ -415,8 +442,21 @@ class PostTradeAgent(BaseAgent):
             decision_ledger_candidate_id = (review_context_facts.get("candidate") or {}).get(
                 "decision_ledger_candidate_id"
             )
-            ai_hypothesis_condition, ai_evidence_id = self._propose_hypothesis(
-                review_context_facts, decision_ledger_candidate_id
+            current_entity_ids = tuple(
+                str(value)
+                for value in (
+                    outcome_record.outcome_id if outcome_record else None,
+                    experiment_memory_id,
+                    decision_ledger_candidate_id,
+                    (review_context_facts.get("candidate") or {}).get("candidate_id"),
+                )
+                if value
+            )
+            ai_hypothesis_condition, ai_evidence_id, knowledge_reference = self._propose_hypothesis(
+                review_context_facts,
+                decision_ledger_candidate_id,
+                research_as_of=research_as_of,
+                current_entity_ids=current_entity_ids,
             )
             ai_hypothesis_experiment_id: str | None = None
             if ai_hypothesis_condition is not None:
@@ -433,6 +473,12 @@ class PostTradeAgent(BaseAgent):
                             "hypothesis_condition": ai_hypothesis_condition.to_dict(),
                             "evaluated_at_creation": ai_hypothesis_evaluation_dict,
                             "outcome_id": outcome_record.outcome_id if outcome_record else None,
+                            # Phase 2 Piece 15: links this persisted
+                            # hypothesis to the AI call and the exact
+                            # knowledge context it was proposed with.
+                            "ai_evidence_id": ai_evidence_id,
+                            "knowledge_context_id": knowledge_reference.get("context_id"),
+                            "knowledge_context_status": knowledge_reference.get("status"),
                         },
                         "v2",
                     ),
@@ -556,9 +602,45 @@ class PostTradeAgent(BaseAgent):
             logger.warning("post_trade_ai_explanation_failed error=%s", exc)
             return None
 
+    def _knowledge_context(
+        self,
+        review_context_facts: dict[str, Any],
+        research_as_of: datetime | None,
+        current_entity_ids: tuple[str, ...],
+    ) -> KnowledgeResearchContext:
+        """Phase 2 Piece 15: bounded, as-of-filtered historical knowledge
+        for THIS hypothesis call only. Never raises -- an index/memory
+        failure or a missing as-of becomes an explicit UNAVAILABLE
+        context and the hypothesis call proceeds exactly as before."""
+        retrieved_at = datetime.now(IST)
+        try:
+            if research_as_of is None:
+                raise ValueError("no research as-of supplied -- knowledge retrieval skipped (fail closed)")
+            setup_type = (review_context_facts.get("candidate") or {}).get("setup_type")
+            query = ResearchRetrievalQuery(
+                as_of=research_as_of,
+                setup_type=setup_type if isinstance(setup_type, str) and setup_type else None,
+                exclude_entity_ids=tuple(sorted(current_entity_ids)),
+            )
+            return build_context_from_memory(self.memory, query, retrieved_at)
+        except Exception as exc:  # noqa: BLE001 - knowledge is optional; never blocks the hypothesis call or the close.
+            logger.warning("post_trade_knowledge_context_unavailable error=%s", exc)
+            return unavailable_knowledge_context(
+                as_of=research_as_of.isoformat() if research_as_of else "",
+                retrieved_at=retrieved_at.isoformat(),
+                retrieval_filters={},
+                retrieval_version=RETRIEVAL_VERSION,
+                index_version=INDEX_VERSION,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+
     def _propose_hypothesis(
-        self, review_context_facts: dict[str, Any], correlation_id: str | None
-    ) -> tuple[HypothesisCondition | None, str | None]:
+        self,
+        review_context_facts: dict[str, Any],
+        correlation_id: str | None,
+        research_as_of: datetime | None = None,
+        current_entity_ids: tuple[str, ...] = (),
+    ) -> tuple[HypothesisCondition | None, str | None, dict[str, Any]]:
         """Phase 2 Piece 2: asks the real AI provider for exactly one
         falsifiable hypothesis, given the real trade + real prior pattern
         stats already assembled by learning/trade_review_context.py.
@@ -576,9 +658,26 @@ class PostTradeAgent(BaseAgent):
         Returns the real ai_evidence_id alongside the parsed condition so
         the caller can later link it into a decision-artifact correction;
         never changes what hypothesis is parsed or how.
+
+        Phase 2 Piece 15: optionally enriched with bounded, as-of-filtered
+        historical knowledge (knowledge/research_retrieval.py). Only when
+        that context is POPULATED does the task switch to
+        POST_TRADE_HYPOTHESIS_WITH_KNOWLEDGE and the facts gain the one
+        extra key HISTORICAL_KNOWLEDGE_FACTS_KEY; EMPTY/UNAVAILABLE leave
+        the task and facts exactly as before. Parsing, validation,
+        evaluation and persistence downstream are unchanged. The third
+        return value is the context REFERENCE (ids/hashes/status, no
+        note bodies), also recorded on the AI evidence.
         """
+        knowledge_context = self._knowledge_context(review_context_facts, research_as_of, current_entity_ids)
+        knowledge_reference = knowledge_context.to_reference()
+        task = POST_TRADE_HYPOTHESIS
+        facts = review_context_facts
+        if knowledge_context.status == CONTEXT_STATUS_POPULATED:
+            task = POST_TRADE_HYPOTHESIS_WITH_KNOWLEDGE
+            facts = {**review_context_facts, HISTORICAL_KNOWLEDGE_FACTS_KEY: knowledge_context.to_prompt_dict()}
         analysis, evidence = build_ai_evidence(
-            self.ai_router, POST_TRADE_HYPOTHESIS, review_context_facts, datetime.now(IST), correlation_id
+            self.ai_router, task, facts, datetime.now(IST), correlation_id, knowledge_context=knowledge_reference
         )
         # The real, stable id to hand back to the caller (for a later
         # decision-artifact correction) is `evidence.ai_evidence_id` --
@@ -595,13 +694,13 @@ class PostTradeAgent(BaseAgent):
             logger.warning("ai_evidence_persist_failed error=%s", exc)
             ai_evidence_id = None
         if analysis is None:
-            return None, ai_evidence_id
+            return None, ai_evidence_id, knowledge_reference
         try:
             structured = analysis.source_facts.get("structured")
-            return parse_hypothesis_condition(structured), ai_evidence_id
+            return parse_hypothesis_condition(structured), ai_evidence_id, knowledge_reference
         except Exception as exc:  # noqa: BLE001 - AI enrichment is optional; failure must not affect the already-recorded real trade facts.
             logger.warning("post_trade_ai_hypothesis_failed error=%s", exc)
-            return None, ai_evidence_id
+            return None, ai_evidence_id, knowledge_reference
 
     def _record_decision_artifact_correction(
         self, decision_ledger_candidate_id: str, ai_hypothesis_experiment_id: str | None, ai_evidence_id: str | None
