@@ -53,6 +53,7 @@ from data.instruments import OptionInstrument
 from data.news import NewsItem
 from data.option_chain import OptionQuote
 from execution.live_context import build_live_context
+from learning.evidence_provenance import SIMULATED_EVIDENCE
 
 LABEL = "[DEMO - ILLUSTRATIVE ONLY, NOT A REAL SIGNAL]"
 
@@ -240,7 +241,8 @@ def run_demo_trade(database_path: Path | None = None) -> dict[str, Any]:
     for line in context.get("candidate_evidence", []):
         _say(f"  evidence: {line}")
 
-    orchestrator = Orchestrator(settings)
+    # Phase 2 Piece 16: a demo is never production evidence.
+    orchestrator = Orchestrator(settings, evidence_class=SIMULATED_EVIDENCE)
     cycle = orchestrator.run_cycle(context)
 
     _say()

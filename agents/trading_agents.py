@@ -35,6 +35,7 @@ from knowledge.research_retrieval import (
     build_context_from_memory,
 )
 from knowledge.schema import INDEX_VERSION
+from learning.evidence_provenance import EVIDENCE_CLASS_FIELD, validate_evidence_stamp
 from learning.experiment_manager import Experiment, create_experiment
 from learning.hypothesis import HypothesisCondition, evaluate_hypothesis, parse_hypothesis_condition
 from learning.learning_event import build_learning_event, record_learning_event
@@ -331,9 +332,16 @@ class PostTradeAgent(BaseAgent):
     name = "post_trade"
     timeout_seconds = 20.0  # see GlobalResearchAgent's identical comment on why
 
-    def __init__(self, memory: MemoryStore, ai_router: AIRouter | None = None) -> None:
+    def __init__(
+        self, memory: MemoryStore, ai_router: AIRouter | None = None, evidence_class: str | None = None
+    ) -> None:
         self.memory = memory
         self.ai_router = ai_router or AIRouter()
+        # Phase 2 Piece 16: provenance stamp for the canonical "trade"
+        # record this agent writes. None (the default) writes no stamp ->
+        # INSUFFICIENT_EVIDENCE downstream, exactly as every pre-Piece-16
+        # record. Only main.py's live session passes REAL_PRODUCTION.
+        self.evidence_class = validate_evidence_stamp(evidence_class)
 
     def analyze(self, context: dict[str, Any]) -> AgentResult:
         outcome = context.get("outcome", "NO_TRADE")
@@ -372,13 +380,15 @@ class PostTradeAgent(BaseAgent):
         # available (every existing test's hand-built outcome_facts) --
         # fully backward compatible.
         outcome_record = None
+        persisted_trade_payload: dict[str, Any] | None = None
         if review_context_facts is not None:
             outcome_record = build_trade_outcome_record(review_context_facts)
-            record_trade(self.memory, outcome_record.to_dict(), datetime.now(IST))
+            persisted_trade_payload = self._stamped(outcome_record.to_dict())
+            record_trade(self.memory, persisted_trade_payload, datetime.now(IST))
         else:
             record_trade(
                 self.memory,
-                {
+                self._stamped({
                     "outcome": outcome,
                     "pnl": pnl,
                     "setup_type": setup_type,
@@ -392,7 +402,7 @@ class PostTradeAgent(BaseAgent):
                     "confidence": context.get("confidence"),
                     "stop_was_trailed": context.get("stop_was_trailed"),
                     "hold_seconds": hold_seconds,
-                },
+                }),
                 datetime.now(IST),
             )
         # Phase 2 Piece 14: the exact real dict just persisted above as
@@ -403,7 +413,7 @@ class PostTradeAgent(BaseAgent):
         # "trade" record is never retroactively updated (MemoryStore is
         # append-only), so a knowledge-export reader must see the SAME
         # dict that was actually written, not the later-mutated one.
-        persisted_outcome_record = outcome_record.to_dict() if outcome_record is not None else None
+        persisted_outcome_record = persisted_trade_payload
         # Phase 2 Piece 14: the real memory_id this plain Experiment was
         # just committed under, read back immediately (see _read_back's
         # own docstring for why a read-back rather than trusting the
@@ -547,6 +557,13 @@ class PostTradeAgent(BaseAgent):
             experiment_entry=experiment_entry,
             ai_hypothesis_entry=ai_hypothesis_entry,
         )
+
+    def _stamped(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Phase 2 Piece 16: adds the provenance stamp only when one was
+        supplied -- with no stamp the payload is byte-identical to before."""
+        if self.evidence_class is not None:
+            payload[EVIDENCE_CLASS_FIELD] = self.evidence_class
+        return payload
 
     def _read_back(self, memory_type: str, memory_id: str | None) -> dict[str, Any] | None:
         """Phase 2 Piece 14: a real, bounded read-back (limit=5) of a

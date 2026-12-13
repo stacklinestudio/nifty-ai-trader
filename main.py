@@ -19,10 +19,13 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 
 from agents.orchestrator import Orchestrator
+from ai.provider import build_ai_provider
+from ai.router import AIRouter
 from backtest.daily_backtest import run_daily_backtest
 from backtest.daily_backtest_report import write_daily_backtest_report
 from backtest.engine import BacktestEngine
@@ -46,6 +49,13 @@ from integrations.obsidian import ObsidianExporter
 from integrations.telegram import TelegramNotifier
 from knowledge.event_export import export_promotion_decision
 from learning.auto_promotion_pipeline import run_automatic_promotion_cycle
+from learning.evidence_provenance import REAL_PRODUCTION_EVIDENCE
+from learning.improvement_proposals import (
+    accept_proposal_for_experiment,
+    mark_insufficient_evidence,
+    reject_proposal,
+)
+from learning.learning_analysis import ReadOnlyLearningStore, run_learning_analysis
 from learning.memory import MemoryStore
 from learning.promotion_evidence_types import PROMOTION_EVALUATION_MEMORY_TYPE
 from monitoring.health import check_health, system_health
@@ -309,7 +319,9 @@ def run_scheduled_day(settings: Settings) -> dict:
     # object with the trading loop). Kept here (not just in start_day)
     # for `python main.py run`'s own direct call to this function.
     _start_live_status_server_in_background_safely(settings)
-    orchestrator = Orchestrator(settings, database)
+    # Phase 2 Piece 16: the ONE entry point that stamps REAL_PRODUCTION --
+    # paper-executed trades on real live market data (never real money).
+    orchestrator = Orchestrator(settings, database, evidence_class=REAL_PRODUCTION_EVIDENCE)
     calendar = NseCalendar()
     kite = build_kite_session(settings)
 
@@ -709,6 +721,57 @@ def paper_dry_run(settings: Settings) -> dict:
     }
 
 
+def run_learning_analysis_command(
+    settings: Settings, *, record: bool = False, create_experiments: bool = False,
+    use_ai: bool = False, capture_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Phase 2 Piece 16: the `learning-analysis` command body. Reads through
+    a read-only SQLite connection; writes only with record=True. The RAW
+    tick files are only ever streamed read-only."""
+    reader = ReadOnlyLearningStore(Path(settings.database_path))
+    writer = MemoryStore(settings.database_path) if record else None
+    router = AIRouter(build_ai_provider(settings)) if use_ai else None
+    return run_learning_analysis(
+        reader=reader, signals=reader.signals(), capture_dir=capture_dir,
+        now=datetime.datetime.now(IST), ai_router=router, writer=writer,
+        create_experiments=create_experiments, system_incident_count=reader.system_incident_count(),
+    )
+
+
+def learning_analysis_summary(result: dict[str, Any]) -> dict[str, Any]:
+    analysis = result["analysis"]
+    return {
+        "report_id": analysis["report_id"],
+        "real_closed_trades": analysis["real_closed_trades"],
+        "trade_evaluations_by_class": analysis["trade_evaluations_by_class"],
+        "archive_evaluations": analysis["archive_evaluations"],
+        "data_sufficiency": analysis["data_sufficiency"],
+        "calibration_overall": {c: v["overall"] for c, v in analysis["calibration"].items()},
+        "findings": {c: v["slices_scanned"] for c, v in analysis["patterns"].get("evidence_classes", {}).items()},
+        "component_limitations": analysis["component_limitations"],
+        "system_incident_count": analysis["system_incident_count"],
+        "ai": result["ai"],
+        "recorded": result["recorded"],
+        "steps": result["steps"],
+    }
+
+
+def review_learning_proposal(
+    settings: Settings, proposal_id: str, *, reviewer: str, action: str, reason: str | None = None
+) -> dict[str, Any]:
+    """Phase 2 Piece 16: the explicit HUMAN review action -- the only CLI
+    path that can move a proposal to ACCEPTED_FOR_EXPERIMENT."""
+    memory = MemoryStore(settings.database_path)
+    now = datetime.datetime.now(IST)
+    if action == "accept":
+        return accept_proposal_for_experiment(memory, proposal_id, reviewer=reviewer, now=now, note=reason)
+    if action == "reject":
+        return reject_proposal(memory, proposal_id, reviewer=reviewer, reason=reason or "rejected by reviewer", now=now)
+    return mark_insufficient_evidence(
+        memory, proposal_id, reviewer=reviewer, reason=reason or "insufficient evidence", now=now
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="NIFTY AI Trader V2 (paper-only by default)")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -748,6 +811,22 @@ def main() -> int:
     regime_report_command = sub.add_parser("regime-report")
     regime_report_command.add_argument("--data", required=True)
     regime_report_command.add_argument("--output", default="reports/generated/regime_report.json")
+    # Phase 2 Piece 16: learning analysis -- an explicit command, never a
+    # thread or hook. Default: analysis-only, read-only DB, no Claude call.
+    learning_command = sub.add_parser("learning-analysis")
+    learning_command.add_argument("--record", action="store_true",
+                                  help="persist report/evaluations/proposals (deduplicated)")
+    learning_command.add_argument("--create-experiments", action="store_true",
+                                  help="with --record: create experiments for HUMAN-accepted proposals (max 5)")
+    learning_command.add_argument("--ai", action="store_true", help="make ONE bounded Claude call")
+    learning_command.add_argument("--capture-dir", default="data/private/option_tick_capture")
+    learning_command.add_argument("--output", default=None, help="optional JSON output path")
+    # Phase 2 Piece 16: the HUMAN review action for improvement proposals.
+    review_command = sub.add_parser("learning-proposal-review")
+    review_command.add_argument("--proposal-id", required=True)
+    review_command.add_argument("--reviewer", required=True)
+    review_command.add_argument("--action", required=True, choices=("accept", "reject", "insufficient-evidence"))
+    review_command.add_argument("--reason", default=None)
     for name in (
         "health",
         "health-gate",
@@ -823,6 +902,26 @@ def main() -> int:
         Path(args.output).parent.mkdir(parents=True, exist_ok=True)
         Path(args.output).write_text(json.dumps(rows, indent=2, default=str), encoding="utf-8")
         print(f"wrote {len(rows)} real regime/strategy report rows to {args.output}")
+        return 0
+    if args.command == "learning-analysis":
+        if args.create_experiments and not args.record:
+            parser.error("--create-experiments requires --record")
+        result = run_learning_analysis_command(
+            settings, record=args.record, create_experiments=args.create_experiments, use_ai=args.ai,
+            capture_dir=Path(args.capture_dir),
+        )
+        text = json.dumps(learning_analysis_summary(result), indent=2, default=str)
+        if args.output:
+            Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.output).write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
+        print(text)
+        return 0
+    if args.command == "learning-proposal-review":
+        record = review_learning_proposal(
+            settings, args.proposal_id, reviewer=args.reviewer, action=args.action, reason=args.reason,
+        )
+        print(json.dumps({"proposal_id": record["proposal_id"], "status": record["status"],
+                          "version": record["version"], "actor": record["actor"]}, indent=2))
         return 0
     if args.command == "auto-promote":
         candles = pd.read_csv(args.data, parse_dates=["date"]).set_index("date")

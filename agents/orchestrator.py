@@ -64,6 +64,7 @@ from knowledge.event_export import (
     export_system_incident,
     export_trade_outcome,
 )
+from learning.evidence_provenance import SIMULATED_EVIDENCE, validate_evidence_stamp
 from learning.memory import MemoryStore
 from learning.trade_review_context import build_trade_review_context
 from monitoring.live_status_server import dashboard_url, kite_chart_url, live_status_url
@@ -172,6 +173,7 @@ class Orchestrator:
         ai_router: AIRouter | None = None,
         dry_run: bool = False,
         now: datetime | None = None,
+        evidence_class: str | None = None,
     ) -> None:
         """dry_run (Brief 10): the safe, explicit replacement for manually
         zeroing every Settings notification/vault field one at a time in a
@@ -246,7 +248,15 @@ class Orchestrator:
         self.execution_agent = ExecutionAgent(self.paper_broker, settings)
         self.validator = IndependentTradeValidator()
         self.memory = MemoryStore(settings.database_path)
-        self.post_trade_agent = PostTradeAgent(self.memory, self.ai_router)
+        # Phase 2 Piece 16: provenance stamp for canonical trade records.
+        # Explicit only -- never inferred from "not dry_run" (demo_trade.py
+        # builds a non-dry-run Orchestrator). dry_run=True means a
+        # backtest/investigation run, so it defaults to SIMULATED; every
+        # other caller writes no stamp unless it passes one.
+        self.evidence_class = validate_evidence_stamp(
+            evidence_class if evidence_class is not None else (SIMULATED_EVIDENCE if dry_run else None)
+        )
+        self.post_trade_agent = PostTradeAgent(self.memory, self.ai_router, evidence_class=self.evidence_class)
         self.trade_supervisor_agent = TradeSupervisorAgent()
         if dry_run:
             self.telegram = TelegramNotifier()

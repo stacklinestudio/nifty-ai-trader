@@ -535,3 +535,12 @@ def unavailable_knowledge_context(
         excluded_counts={},
         error=error,
     )
+
+
+def frame_untrusted_text(text: str) -> tuple[str, tuple[str, ...]]:
+    """Phase 2 Piece 16: the same delimiter-collision-safe framing used for
+    knowledge notes, exposed for other untrusted text placed in a model
+    prompt (prior AI hypotheses' rationale, earlier proposal titles).
+    Returns (framed text, transforms applied)."""
+    safe, transforms = _safe_body(text)
+    return _framed_safe(safe), transforms

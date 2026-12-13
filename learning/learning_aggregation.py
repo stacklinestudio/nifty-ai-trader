@@ -54,7 +54,24 @@ class LearningAggregate:
 
 
 def _real_events(memory: MemoryStore) -> list[dict[str, Any]]:
-    return [e["payload"] for e in memory.recent(memory_type="learning_event", limit=_ALL_LEARNING_EVENTS_LIMIT)]
+    """Phase 2 Piece 16: duplicate learning events for the same outcome
+    count ONCE (the first persisted wins); events without an outcome_id
+    are kept as before. Nothing stored is changed."""
+    rows = sorted(
+        memory.recent(memory_type="learning_event", limit=_ALL_LEARNING_EVENTS_LIMIT),
+        key=lambda e: (e.get("timestamp") or "", e.get("memory_id") or ""),
+    )
+    seen: set[str] = set()
+    events = []
+    for row in rows:
+        payload = row["payload"]
+        outcome_id = payload.get("outcome_id")
+        if outcome_id:
+            if outcome_id in seen:
+                continue
+            seen.add(outcome_id)
+        events.append(payload)
+    return events
 
 
 def _average(values: list[float]) -> float | None:
