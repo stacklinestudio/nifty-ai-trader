@@ -1552,6 +1552,8 @@ def _render_sidebar(view: dict[str, Any], settings: Settings | None) -> str:
     no JS required), a real current mode indicator, and real Kite/AI
     connection status at the bottom (both reused gate checks, never
     recomputed)."""
+    from monitoring.dashboard_analytics_ui import analytics_nav_html  # Phase 2 Piece 19
+
     kite = view["kite_status"]
     ai = _gate_check(view["gate"], "ai_provider")
     kite_dot = "dot-ok" if kite and kite.status == "OK" else "dot-fail"
@@ -1575,6 +1577,7 @@ def _render_sidebar(view: dict[str, Any], settings: Settings | None) -> str:
 <div class="brand"><span class="brand-mark">N</span><div><div class="brand-name">NIFTY AI Trader</div><div class="brand-sub">Command Center</div></div></div>
 <div class="mode-pill">{_esc(mode_label)}</div>
 <ul class="side-nav">{nav_html}</ul>
+{analytics_nav_html()}
 <div class="side-footer">
 <div class="side-status"><span class="dot {kite_dot}"></span>Kite: {_esc(kite.status if kite else "N/A")}</div>
 <div class="side-status"><span class="dot {ai_dot}"></span>AI: {_esc(ai.status if ai else "N/A")}</div>
@@ -1752,6 +1755,14 @@ def render_dashboard(
     # demo mode unmistakable.
     build_marker = f"build {_esc(real_git_commit_hash())} &middot; generated {timestamp}"
     kind_badges_json = json.dumps(_KIND_BADGE_HTML)
+    # Phase 2 Piece 19: analytics sections (empty skeletons; data arrives as
+    # JSON from the separate /api/analytics/ slow tier, rendered with
+    # textContent only -- see monitoring/dashboard_analytics_ui.py).
+    from monitoring.dashboard_analytics_ui import (
+        ANALYTICS_CSS,
+        analytics_js,
+        analytics_sections_html,
+    )
 
     overview_html = f"""
 <section class="hero-section" id="overview">
@@ -2199,6 +2210,7 @@ body {{
   .main {{ padding: var(--sp-4); }}
   :root {{ --fs-2xl: 1.9rem; --fs-hero: 2.4rem; }}
 }}
+{ANALYTICS_CSS}
 </style>
 </head>
 <body{body_class}>
@@ -2211,6 +2223,7 @@ body {{
 <div class="grid">
 {grid_html}
 </div>
+{analytics_sections_html()}
 <p class="footer">This page never accepts writes: no form, no button, nothing here can close, open, or modify a position. It is a window into the system, not a control surface. Page rendered {timestamp} &middot; data as of {_esc(view.get('computed_at', timestamp))} &middot; auto-refresh every {refresh_seconds}s &middot; <a href="{LIVE_PATH}" style="color: var(--accent);">live position page</a></p>
 <p class="build-marker">{build_marker}</p>
 </main>
@@ -2580,6 +2593,9 @@ body {{
     }}
   }});
 }})();
+</script>
+<script>
+{analytics_js()}
 </script>
 </body>
 </html>"""

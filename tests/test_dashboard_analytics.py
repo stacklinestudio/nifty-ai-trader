@@ -675,3 +675,24 @@ def test_safety_defaults_unchanged():
     assert s.live_trading_enabled is False
     assert s.signal_threshold == 75.0
     assert s.ai_model == "claude-haiku-4-5-20251001"
+
+
+def test_served_at_is_stamped_per_response_not_cached(monkeypatch):
+    clock = [0.0]
+    cache = da.AnalyticsCache(ttl_seconds=30, clock=lambda: clock[0])
+    stamps = iter(["2026-12-14T12:00:00+05:30", "2026-12-14T12:00:20+05:30"])
+
+    class _FakeDatetime:
+        @staticmethod
+        def now(tz=None):
+            from datetime import datetime as real
+
+            return real.fromisoformat(next(stamps))
+
+    monkeypatch.setattr(da, "datetime", _FakeDatetime)
+    monkeypatch.setattr(da, "build_panel", lambda panel, ctx, params: {"panel": panel, "meta": {"as_of": "x"}})
+    _, first = da.handle_analytics_request("/api/analytics/command", "", lambda: None, cache)
+    clock[0] = 20.0
+    _, second = da.handle_analytics_request("/api/analytics/command", "", lambda: None, cache)
+    assert first["meta"] is second["meta"] or first["meta"] == second["meta"]  # cached body
+    assert (first["served_at"], second["served_at"]) == ("2026-12-14T12:00:00+05:30", "2026-12-14T12:00:20+05:30")

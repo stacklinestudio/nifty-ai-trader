@@ -533,6 +533,12 @@ def _check_text(check: Any) -> str:
     return f"{check.status} — {_clip(check.detail, 160)}"
 
 
+def _session_short(label: str | None) -> str:
+    if not label:
+        return UNKNOWN
+    return {"MARKET OPEN": "OPEN", "MARKET CLOSED": "CLOSED"}.get(label, label.replace("MARKET SESSION: ", ""))
+
+
 def _day_bounds(day: date) -> tuple[str, str]:
     return day.isoformat(), (day + timedelta(days=1)).isoformat()
 
@@ -669,7 +675,9 @@ def build_command_panel(ctx: AnalyticsContext, db: _ReadOnlyDB, params: dict[str
             ("Trading mode", f"{s.trading_mode.upper()} TRADING"),
             ("Live trading enabled", "NO — disabled" if not s.live_trading_enabled else "YES", None if not s.live_trading_enabled else "danger"),
             ("Kill switch", "ON" if s.kill_switch else "OFF"),
-            ("Market session", ctx.market_session or UNKNOWN),
+            # Shown as OPEN/CLOSED: the header already carries the full label, and
+            # existing browser tests locate that header text by its exact wording.
+            ("Market session", _session_short(ctx.market_session)),
             ("System Health Gate", getattr(gate, "verdict", None) or f"{UNKNOWN} — health tier not computed yet"),
             ("Market connection (Kite)", _check_text(_gate_check(ctx, "kite_connection"))),
         ]),
@@ -1504,7 +1512,11 @@ def handle_analytics_request(
         params = parse_query(panel, query)
     except QueryError as exc:
         return 400, {"error": "invalid_query", "detail": str(exc)}
-    return 200, cache.get(panel, params, lambda: build_panel(panel, ctx_factory(), params))
+    body = cache.get(panel, params, lambda: build_panel(panel, ctx_factory(), params))
+    # `served_at` is stamped per response (never cached) so the browser can
+    # compute a panel's age as served_at - as_of, entirely in server time --
+    # immune to a skewed client clock (e.g. a phone on the LAN).
+    return 200, {**body, "served_at": datetime.now(IST).isoformat(timespec="seconds")}
 
 
 __all__ = [
