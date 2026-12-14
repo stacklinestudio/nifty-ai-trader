@@ -75,8 +75,11 @@ def test_clicking_outside_the_open_popover_closes_it(page):
     assert _popover_open_and_visible(page) is True
 
     # A real click well outside the <details> element -- the page body,
-    # near "MARKET CLOSED".
-    page.click("text=MARKET CLOSED", timeout=5000)
+    # on the session-status chip. Its label is computed from the wall
+    # clock ("MARKET OPEN" during NSE hours, "MARKET CLOSED" otherwise);
+    # matching either keeps this test independent of when it runs
+    # (Phase 2 Piece 18 fix: it previously failed during market hours).
+    page.click("text=/MARKET (OPEN|CLOSED)/", timeout=5000)
 
     assert _popover_open_and_visible(page) is False
     assert page.eval_on_selector("#notifications", "el => el.hasAttribute('open')") is False
@@ -103,7 +106,8 @@ def test_clicking_real_chrome_text_no_longer_produces_a_text_selection_caret(pag
     contenteditable/input bug, confirmed separately. user-select: none
     on chrome classes prevents the browser from placing that caret at
     all."""
-    market_status = page.locator("text=MARKET CLOSED").last
+    # Either clock-dependent label of the same chrome chip (see above).
+    market_status = page.locator("text=/MARKET (OPEN|CLOSED)/").last
     box = market_status.bounding_box()
     page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
 

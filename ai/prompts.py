@@ -268,3 +268,20 @@ REVIEW_SUPERVISOR_NARRATIVE = (
     "agreement than the report shows. Put in \"structured\": "
     "{\"narrative\": \"...\"}."
 )
+
+# Phase 2 Piece 18: optional, opt-in (--ai) interpretation of a deterministic
+# strategy-research report. ONE call per run; the report's numbers and
+# classifications are final and computed by code.
+STRATEGY_RESEARCH_INTERPRETATION = (
+    "The facts contain \"deterministic_report\": a strategy-research report "
+    "computed by code on an UNDERLYING PROXY (simulated index-point trades -- "
+    "not option P&L; costs are ASSUMED). Every number, classification and "
+    "sufficiency label in it is final and authoritative; you cannot change "
+    "them. Explain the results, possible reasons for deterioration, regime "
+    "dependencies and parameter sensitivity, and suggest further experiments. "
+    "Never state a number that is not in the report; never claim "
+    "profitability, robustness or significance beyond its classification; "
+    "never recommend promotion, live trading, risk changes or parameter "
+    "changes in production. Put in \"structured\": {\"interpretation\": "
+    "\"...\", \"suggested_experiments\": [\"...\"]}."
+)

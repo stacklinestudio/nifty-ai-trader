@@ -757,6 +757,84 @@ def learning_analysis_summary(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _parse_research_params(raw: list[str] | None) -> dict[str, dict[str, Any]]:
+    overrides: dict[str, dict[str, Any]] = {}
+    for item in raw or []:
+        strategy_id, _, assignment = item.partition(":")
+        key, _, value = assignment.partition("=")
+        if not (strategy_id and key and value):
+            raise ValueError(f"--param must look like STRATEGY:key=value, got {item!r}")
+        overrides.setdefault(strategy_id, {})[key] = int(value) if value.lstrip("-").isdigit() else float(value)
+    return overrides
+
+
+def run_strategy_research_command(settings: Settings, args: argparse.Namespace) -> dict[str, Any]:
+    """Phase 2 Piece 18: `strategy-research`. Reads the CSV and the DB
+    read-only; writes only with --record (MemoryStore) or --output (a NEW
+    user-supplied file). No order, risk, promotion or live-parameter path."""
+    from research.strategy_research import (
+        STRATEGY_IDS,
+        holdout_access_counts,
+        interpret_report,
+        load_csv_snapshot,
+        record_report,
+        run_strategy_research,
+    )
+
+    output = Path(args.output) if args.output else None
+    if output is not None and output.exists():
+        raise SystemExit(f"refusing to overwrite existing file {output}")
+    snapshot = load_csv_snapshot(
+        Path(args.data),
+        datetime.date.fromisoformat(args.start) if args.start else None,
+        datetime.date.fromisoformat(args.end) if args.end else None,
+    )
+    reader = ReadOnlyLearningStore(Path(settings.database_path))
+    report = run_strategy_research(
+        snapshot, tuple(args.strategy or STRATEGY_IDS),
+        detector_overrides=_parse_research_params(args.param), anchored=args.anchored,
+        sensitivity=not args.no_sensitivity, live_gate=not args.no_live_gate,
+        prior_holdout_access=holdout_access_counts(reader), settings=settings,
+    )
+    now = datetime.datetime.now(IST)
+    interpretation = interpret_report(AIRouter(build_ai_provider(settings)), report, now) if args.ai else None
+    recorded = {"enabled": False}
+    if args.record:
+        recorded = {"enabled": True, **record_report(MemoryStore(settings.database_path), report, now,
+                                                     interpretation)}
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps({"report": report, "ai_interpretation": interpretation}, indent=2,
+                                     sort_keys=True, default=str), encoding="utf-8")
+    return {"report": report, "ai_interpretation": interpretation, "recorded": recorded}
+
+
+def strategy_research_summary(result: dict[str, Any]) -> dict[str, Any]:
+    report = result["report"]
+    return {
+        "report_id": report["report_id"],
+        "underlying_proxy": report["underlying_proxy"],
+        "note": report["underlying_proxy_note"],
+        "evidence_class": report["evidence_class"],
+        "data": report["data"],
+        "windows": report["methodology"]["windows"],
+        "trials_evaluated": report["trials_evaluated"],
+        "strategies": [{
+            "strategy_id": s["strategy_id"],
+            "classification": s["classification"]["classification"],
+            "reason": s["classification"]["reason"],
+            "triggers_total": s["triggers_total"],
+            "live_regime_gate_would_allow": s["live_regime_gate_would_allow"],
+            "live_confidence_gate": {k: s["live_confidence_gate"].get(k) for k in (
+                "triggers", "live_candidate_formed", "passed_threshold", "max_live_confidence")},
+            "oos_trade_days": s["out_of_sample"]["trade_days"],
+            "holdout": {k: s["holdout"][k] for k in ("days", "trade_days", "evaluations_count", "burned")},
+        } for s in report["strategies"]],
+        "ai_interpretation": result["ai_interpretation"],
+        "recorded": result["recorded"],
+    }
+
+
 def run_multi_review_command(
     settings: Settings, proposal_id: str, *, supervisor_narrative: bool = False, record: bool = False,
 ) -> dict[str, Any]:
@@ -853,6 +931,21 @@ def main() -> int:
     multi_review_command.add_argument("--supervisor-narrative", action="store_true",
                                       help="add the optional 4th call (narrative only)")
     multi_review_command.add_argument("--record", action="store_true", help="persist append-only review records")
+    # Phase 2 Piece 18: research-only strategy research (underlying proxy).
+    # Read-only by default; never triggered by trading/scheduler/startup.
+    research_command = sub.add_parser("strategy-research")
+    research_command.add_argument("--data", required=True, help="archived NIFTY index minute CSV (read-only)")
+    research_command.add_argument("--start", default=None)
+    research_command.add_argument("--end", default=None)
+    research_command.add_argument("--strategy", action="append", default=None, help="repeatable; default all six")
+    research_command.add_argument("--param", action="append", default=None,
+                                  help="human-supplied candidate, e.g. TREND_CONTINUATION:lookback=12")
+    research_command.add_argument("--anchored", action="store_true")
+    research_command.add_argument("--no-sensitivity", action="store_true")
+    research_command.add_argument("--no-live-gate", action="store_true")
+    research_command.add_argument("--ai", action="store_true", help="ONE bounded Claude interpretation call")
+    research_command.add_argument("--record", action="store_true", help="append the report to MemoryStore")
+    research_command.add_argument("--output", default=None, help="write the JSON report to this NEW file")
     for name in (
         "health",
         "health-gate",
@@ -941,6 +1034,10 @@ def main() -> int:
             Path(args.output).parent.mkdir(parents=True, exist_ok=True)
             Path(args.output).write_text(json.dumps(result, indent=2, default=str), encoding="utf-8")
         print(text)
+        return 0
+    if args.command == "strategy-research":
+        result = run_strategy_research_command(settings, args)
+        print(json.dumps(strategy_research_summary(result), indent=2, default=str))
         return 0
     if args.command == "learning-multi-review":
         if not args.ai:
