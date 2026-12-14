@@ -52,6 +52,9 @@ LIVE_PATH = "/live"
 DASHBOARD_PATHS = ("/", "/dashboard")
 CANDLES_API_PATH = "/api/candles"
 LIVE_STATE_API_PATH = "/api/live-state"
+# Phase 2 Piece 19: read-only analytics slow tier (see
+# monitoring/dashboard_analytics.py). Separate from LIVE_STATE_API_PATH.
+ANALYTICS_API_PREFIX = "/api/analytics/"
 # Command Center v3: the client polls LIVE_STATE_API_PATH this often to
 # patch specific real values (LTP, P&L, verdict, latest events) without
 # a full page reload -- see build_live_state_payload's own docstring
@@ -2613,6 +2616,25 @@ def _make_handler(database: Database, settings: Settings | None = None) -> type[
                 cache["built_at"] = now
             return cache["view"]
 
+    # Phase 2 Piece 19: the analytics slow tier's own cache and context.
+    # `cache["view"]` is read WITHOUT taking cache_lock and without ever
+    # building it -- the analytics tier must never trigger (or wait on)
+    # the health gate's live Kite / Discord / Telegram probes.
+    from monitoring.dashboard_analytics import AnalyticsCache, AnalyticsContext, configured_secrets
+
+    analytics_cache = AnalyticsCache()
+
+    def _analytics_context() -> AnalyticsContext:
+        now = datetime.now(IST)
+        return AnalyticsContext(
+            settings=settings,
+            now=now,
+            health_view=cache["view"],
+            positions_provider=lambda: all_open_position_views(database),
+            market_session=_market_session_label(settings, now),
+            secrets=configured_secrets(settings),
+        )
+
     class _LiveStatusHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             if self.path == LIVE_PATH:
@@ -2650,9 +2672,28 @@ def _make_handler(database: Database, settings: Settings | None = None) -> type[
                 self._respond_json(build_live_state_payload(health_view, fast_view))
             elif self.path.startswith(STATIC_FONTS_PREFIX):
                 self._respond_static_font(self.path[len(STATIC_FONTS_PREFIX) :])
+            elif self.path.startswith(ANALYTICS_API_PREFIX):
+                self._respond_analytics()
             else:
                 self.send_response(404)
                 self.end_headers()
+
+        def _respond_analytics(self) -> None:
+            # Phase 2 Piece 19: the separate, read-only SLOW analytics
+            # tier (monitoring/dashboard_analytics.py). Its own TTL cache;
+            # never runs the System Health Gate -- it only reads the view
+            # the health tier already cached (None => panels say UNKNOWN).
+            # Adds nothing to the /api/live-state fast tier.
+            from urllib.parse import urlsplit
+
+            from monitoring.dashboard_analytics import handle_analytics_request
+
+            if settings is None:
+                self._respond_json({"error": "no_settings"}, status=503)
+                return
+            parts = urlsplit(self.path)
+            status, body = handle_analytics_request(parts.path, parts.query, _analytics_context, analytics_cache)
+            self._respond_json(body, status=status)
 
         def _respond_static_font(self, filename: str) -> None:
             # A real, deliberate allowlist -- never a raw path join --
@@ -2682,9 +2723,9 @@ def _make_handler(database: Database, settings: Settings | None = None) -> type[
             self.end_headers()
             self.wfile.write(body)
 
-        def _respond_json(self, data: Any) -> None:
+        def _respond_json(self, data: Any, status: int = 200) -> None:
             body = json.dumps(data).encode("utf-8")
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self._send_no_cache_headers()
