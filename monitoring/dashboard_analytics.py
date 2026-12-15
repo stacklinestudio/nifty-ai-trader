@@ -49,6 +49,7 @@ from typing import Any
 from urllib.parse import parse_qsl
 
 from config import IST, Settings
+from data.calendar import HOLIDAY_LIST_VERIFIED_THROUGH, holiday_list_coverage_warning
 from learning.calibration import MIN_INDEPENDENT_DAYS, MIN_INDEPENDENT_TRADES
 from learning.evidence_provenance import (
     EVIDENCE_CLASS_FIELD,
@@ -638,6 +639,13 @@ def _headroom_kv(h: dict[str, Any]) -> dict[str, Any]:
 # ------------------------------------------------------------------ panels
 
 
+def _holiday_list_row(today: date) -> tuple:
+    warning = holiday_list_coverage_warning(today)
+    if warning:
+        return ("NSE holiday list", f"EXPIRED — {warning}", "danger")
+    return ("NSE holiday list", f"verified through {HOLIDAY_LIST_VERIFIED_THROUGH.isoformat()}")
+
+
 def build_command_panel(ctx: AnalyticsContext, db: _ReadOnlyDB, params: dict[str, Any]) -> dict[str, Any]:
     s = ctx.settings
     gate = _gate(ctx)
@@ -681,6 +689,10 @@ def build_command_panel(ctx: AnalyticsContext, db: _ReadOnlyDB, params: dict[str
             ("Market session", _session_short(ctx.market_session)),
             ("System Health Gate", getattr(gate, "verdict", None) or f"{UNKNOWN} — health tier not computed yet"),
             ("Market connection (Kite)", _check_text(_gate_check(ctx, "kite_connection"))),
+            # Piece 22: read-only visibility of the sealed research date and of
+            # whether the NSE holiday list still covers today.
+            ("Research sealed from", s.research_sealed_from or "NOT SET"),
+            _holiday_list_row(ctx.today),
         ]),
         _kv("Market & strategy", [
             ("Current regime (latest decision-ledger entry)", regime or NO_DATA),

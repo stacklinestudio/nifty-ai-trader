@@ -78,7 +78,10 @@ def test_only_the_live_session_entry_point_passes_real_production():
             for kw in call.keywords:
                 if kw.arg == "evidence_class":
                     stamps.setdefault(ast.unparse(kw.value), []).append(path)
-    assert stamps.get("REAL_PRODUCTION_EVIDENCE") == ["main.py"]
+    # Piece 22: the REAL constant is never passed directly any more; the live
+    # session entry point passes the resolver's conclusion (session_evidence).
+    assert "REAL_PRODUCTION_EVIDENCE" not in stamps
+    assert stamps.get("session_evidence") == ["main.py"]
     assert stamps.get("SIMULATED_EVIDENCE") == [str(Path("demo/demo_trade.py"))]
     live = [c for c in _orchestrator_calls("main.py")
             if any(kw.arg == "evidence_class" for kw in c.keywords)]

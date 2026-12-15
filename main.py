@@ -15,6 +15,7 @@ import argparse
 import dataclasses
 import datetime
 import json
+import sys
 import tempfile
 import threading
 import time
@@ -138,6 +139,43 @@ def build_kite_session(settings: Settings) -> object | None:
     kite = KiteConnect(api_key=settings.kite_api_key)
     kite.set_access_token(settings.kite_access_token)
     return kite
+
+
+def resolve_session_evidence_class(
+    settings: Settings, calendar: NseCalendar, kite: object | None, now: datetime.datetime, *, dry_run: bool = False,
+) -> str | None:
+    """Phase 2 Piece 22: the provenance stamp for a scheduled session is a
+    CONCLUSION, not a constant. REAL_PRODUCTION only when ALL hold: paper
+    mode; not a dry run; `now` (wall clock) is an NSE trading day per the
+    holiday-aware calendar; a Kite access token is configured; and `kite` is
+    an instance of the real kiteconnect.KiteConnect class. Otherwise None
+    (no stamp = INSUFFICIENT_EVIDENCE, which every analysis already treats as
+    not-production) with one log line naming every unmet condition.
+
+    An honesty guard against ACCIDENTS (a stub client, a holiday, a test
+    harness), not cryptographic proof: a deliberate caller with the real
+    client class on a trading day could still obtain the stamp."""
+    unmet: list[str] = []
+    if settings.trading_mode != "paper":
+        unmet.append(f"trading mode is {settings.trading_mode!r}, not paper")
+    if dry_run:
+        unmet.append("dry run")
+    day = now.astimezone(IST).date()
+    if not calendar.is_trading_day(day):
+        unmet.append(f"{day.isoformat()} is not an NSE trading day")
+    if not settings.kite_access_token:
+        unmet.append("no Kite access token configured")
+    try:
+        from kiteconnect import KiteConnect
+    except ImportError:
+        unmet.append("kiteconnect is not installed")
+    else:
+        if not isinstance(kite, KiteConnect):
+            unmet.append(f"market-data client is {type(kite).__name__}, not a genuine KiteConnect session")
+    if unmet:
+        logger.warning("session_evidence_not_real_production reasons=%s", "; ".join(unmet))
+        return None
+    return REAL_PRODUCTION_EVIDENCE
 
 
 def build_live_quote_source(settings: Settings, symbol: str, kite: object | None = None):
@@ -320,11 +358,14 @@ def run_scheduled_day(settings: Settings) -> dict:
     # object with the trading loop). Kept here (not just in start_day)
     # for `python main.py run`'s own direct call to this function.
     _start_live_status_server_in_background_safely(settings)
-    # Phase 2 Piece 16: the ONE entry point that stamps REAL_PRODUCTION --
+    # Phase 2 Piece 16: the ONE entry point that can stamp REAL_PRODUCTION --
     # paper-executed trades on real live market data (never real money).
-    orchestrator = Orchestrator(settings, database, evidence_class=REAL_PRODUCTION_EVIDENCE)
+    # Piece 22: only when resolve_session_evidence_class concludes the
+    # session is genuine (it used to be an unconditional constant).
     calendar = NseCalendar()
     kite = build_kite_session(settings)
+    session_evidence = resolve_session_evidence_class(settings, calendar, kite, datetime.datetime.now(IST))
+    orchestrator = Orchestrator(settings, database, evidence_class=session_evidence)
 
     def quote_source_factory(symbol: str):
         return build_live_quote_source(settings, f"NFO:{symbol}", kite)
@@ -1001,7 +1042,12 @@ def main() -> int:
         sub.add_parser(name)
     args = parser.parse_args()
     settings = Settings()
-    settings.validate()
+    try:
+        settings.validate()
+    except ValueError as exc:
+        # Piece 22: a configuration error stops startup with ONE clear line.
+        print(f"configuration error: {exc}", file=sys.stderr)
+        return 2
     if args.command in {"backtest", "report"}:
         candles = load(args.data)
         result = engine(settings).run(candles)
@@ -1073,7 +1119,14 @@ def main() -> int:
         print(text)
         return 0
     if args.command == "strategy-research":
-        result = run_strategy_research_command(settings, args)
+        from research.strategy_research import SealedPeriodError
+
+        try:
+            result = run_strategy_research_command(settings, args)
+        except SealedPeriodError as exc:
+            # Piece 22: a sealed/burned-period refusal is one clear line, not a traceback.
+            print(f"strategy-research refused: {exc}", file=sys.stderr)
+            return 1
         print(json.dumps(strategy_research_summary(result), indent=2, default=str))
         return 0
     if args.command == "learning-multi-review":

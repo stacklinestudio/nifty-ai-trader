@@ -55,7 +55,7 @@ import pandas as pd
 
 from backtest.metrics import calculate_metrics, daily_series_metrics
 from backtest.simulator import Simulator
-from config import IST, Settings
+from config import IST, Settings, validate_research_sealed_from
 from execution.live_context import (
     OPENING_RANGE_MINUTES,
     TECHNICAL_FEATURE_WINDOW_DAYS,
@@ -104,6 +104,10 @@ def check_research_periods(pre_holdout: list[str], holdout: list[str], sealed_fr
     """Refuses (SealedPeriodError) any run that would TRAIN/SELECT on a burned
     holdout, or touch the sealed forward holdout at all; returns the burned
     periods a final holdout overlaps (reported, never silently reused)."""
+    try:  # Piece 22: defence in depth -- a malformed value never disables the guard.
+        sealed_from = validate_research_sealed_from(sealed_from)
+    except ValueError as exc:
+        raise SealedPeriodError(str(exc)) from None
     if sealed_from:
         sealed = [d for d in (*pre_holdout, *holdout) if d >= sealed_from]
         if sealed:

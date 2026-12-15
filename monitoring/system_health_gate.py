@@ -23,6 +23,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from config import IST, Settings
+from data.calendar import holiday_list_coverage_warning
 from data.instrument_archive import ARCHIVE_DIR, real_archive_status
 from data.option_tick_capture import CAPTURE_DIR, read_capture_gaps
 from execution.paper_broker import PaperBroker
@@ -64,6 +65,8 @@ class GateCheck:
 class GateReport:
     verdict: str  # READY or BLOCKED
     checks: tuple[GateCheck, ...]
+    # Piece 22: loud, NON-blocking notices (never change the verdict).
+    warnings: tuple[str, ...] = ()
 
     @property
     def blocking_reasons(self) -> list[str]:
@@ -75,6 +78,8 @@ class GateReport:
             lines.append(f"  [{check.status}] {check.name}: {check.detail}")
         if self.verdict == "BLOCKED":
             lines.append("BLOCKED: " + "; ".join(self.blocking_reasons))
+        for warning in self.warnings:
+            lines.append(f"WARNING: {warning}")
         lines.append(
             "(Reporting only -- this gate does not block main.py run in this brief.)"
         )
@@ -253,4 +258,7 @@ def run_system_health_gate(
     )
     verdict = "READY" if all(check.status == OK for check in checks) else "BLOCKED"
     logger.info("system_health_gate_verdict=%s", verdict)
-    return GateReport(verdict, checks)
+    coverage = holiday_list_coverage_warning(today)
+    if coverage:
+        logger.warning("nse_holiday_list_expired %s", coverage)
+    return GateReport(verdict, checks, (coverage,) if coverage else ())

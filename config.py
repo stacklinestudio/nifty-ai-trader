@@ -3,16 +3,35 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
-from datetime import time
+from datetime import date, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
 
+_ISO_DAY = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
+
 
 def _bool(name: str, default: bool = False) -> bool:
     return os.getenv(name, str(default)).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def validate_research_sealed_from(value: str | None) -> str | None:
+    """Phase 2 Piece 22: RESEARCH_SEALED_FROM is exactly YYYY-MM-DD (a real
+    calendar date) or empty (= not set). Anything else raises ValueError --
+    a malformed value must never silently disable the sealed-holdout guard."""
+    if value is None or value == "":
+        return None
+    if not (isinstance(value, str) and _ISO_DAY.fullmatch(value)):
+        raise ValueError(f"RESEARCH_SEALED_FROM must be exactly YYYY-MM-DD (e.g. 2026-12-21) or empty; got {value!r}")
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        raise ValueError(
+            f"RESEARCH_SEALED_FROM must be a real calendar date in YYYY-MM-DD form; got {value!r}") from None
+    return value
 
 
 @dataclass(frozen=True)
@@ -154,6 +173,7 @@ class Settings:
             raise ValueError("max_trades_per_day must be between 1 and 4")
         if self.entry_scan_cutoff_time >= self.forced_exit_time:
             raise ValueError("entry_scan_cutoff_time must be before forced_exit_time")
+        validate_research_sealed_from(self.research_sealed_from)
 
     @property
     def live_execution_allowed(self) -> bool:
