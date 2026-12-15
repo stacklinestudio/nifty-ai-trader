@@ -6144,7 +6144,7 @@ Real, direct proof this happened on the first live run:
 
 ```
 $ ls -la data/private/option_tick_capture/
--rw-r--r-- 1 prasanth 197121 0 Sep  6 03:42 nifty_option_ticks_2026-09-06.jsonl
+-rw-r--r-- 1 <user> 197121 0 Sep  6 03:42 nifty_option_ticks_2026-09-06.jsonl
 ```
 
 A real, 0-byte file — the thread was killed before its first real tick
@@ -6515,7 +6515,7 @@ All checks passed!
 ```
 $ python main.py demo-live-link
 Demo position written (DEMO DATA, not a real trade): DEMO-NIFTY00000CE
-Live status page: http://192.168.1.2:8765/live
+Live status page: http://<LAN-IP>:8765/live
 Discord sent: True  Telegram sent: True
 
 $ python main.py live-status &
@@ -6546,7 +6546,7 @@ real, immediate reproduction — no waiting "a few minutes" required:
 ```
 $ python main.py demo-live-link
 Demo position written (DEMO DATA, not a real trade): DEMO-NIFTY00000CE
-Live status page: http://192.168.1.2:8765/live
+Live status page: http://<LAN-IP>:8765/live
 Discord sent: True  Telegram sent: True
 
 $ curl -s -m 3 -o /dev/null -w "curl exit/http_code: %{exitcode}/%{http_code}\n" http://127.0.0.1:8765/live
@@ -6857,7 +6857,7 @@ test_non_paper_fill_events_never_get_a_links_line PASSED (telegram)
 Real rendered notification text now reads (example):
 
 ```
-Our dashboard: http://192.168.1.10:8765/live | Kite chart: https://kite.zerodha.com/chart/ext/tvc/NFO/NIFTY24CE/17512194
+Our dashboard: http://<LAN-IP>:8765/live | Kite chart: https://kite.zerodha.com/chart/ext/tvc/NFO/NIFTY24CE/17512194
 ```
 
 **Iframe embedding — tested and rejected, not assumed.** A real, live
@@ -6943,12 +6943,12 @@ Telegram calls intercepted, since no real webhook/token is configured
 in this shell) — showing the complete real event payload:
 
 ```
-dashboard_url: http://192.168.1.2:8765/dashboard
-live_status_url: http://192.168.1.2:8765/live
+dashboard_url: http://<LAN-IP>:8765/dashboard
+live_status_url: http://<LAN-IP>:8765/live
 kite_chart_url: https://kite.zerodha.com/chart/ext/tvc/NFO/DEMO-NIFTY00000CE/999999999
 event output_summary: {'order_id': 'DEMO-ORDER', 'fill_price': 100.0,
-  'dashboard_url': 'http://192.168.1.2:8765/dashboard',
-  'live_status_url': 'http://192.168.1.2:8765/live',
+  'dashboard_url': 'http://<LAN-IP>:8765/dashboard',
+  'live_status_url': 'http://<LAN-IP>:8765/live',
   'kite_chart_url': 'https://kite.zerodha.com/chart/ext/tvc/NFO/DEMO-NIFTY00000CE/999999999',
   'note': 'DEMO DATA, NOT A REAL TRADE -- sent by python main.py demo-live-link'}
 ```
