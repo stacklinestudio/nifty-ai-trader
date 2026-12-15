@@ -37,6 +37,9 @@ from monitoring.live_status_server import (
 )
 from monitoring.system_health_gate import OK, GateCheck, GateReport
 from storage.database import Database
+from tests._network_guard import (
+    block_external_network_allow_loopback,  # noqa: F401 - autouse guard (Piece 20)
+)
 
 
 def _ready_gate() -> GateReport:

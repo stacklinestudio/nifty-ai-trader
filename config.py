@@ -120,6 +120,16 @@ class Settings:
     # Never exposed beyond the local network by anything in this
     # codebase -- no port forwarding, no tunnel, no cloud hosting.
     live_status_port: int = int(os.getenv("LIVE_STATUS_PORT", "8765"))
+    # Phase 2 Piece 20: the dashboard binds LOOPBACK by default (this
+    # machine only). Local-network access (e.g. opening a notification's
+    # link on a phone) is an explicit opt-in: DASHBOARD_BIND_HOST=0.0.0.0
+    # (or a specific LAN address) AND a DASHBOARD_ACCESS_TOKEN of at least
+    # DASHBOARD_MIN_TOKEN_CHARS characters. Without a valid token the server
+    # refuses LAN binding and stays on loopback. The token is a secret:
+    # never logged, never returned by any endpoint (redacted by the
+    # dashboard's own secret scrubbing, which matches "token" fields).
+    dashboard_bind_host: str = os.getenv("DASHBOARD_BIND_HOST", "127.0.0.1")
+    dashboard_access_token: str = os.getenv("DASHBOARD_ACCESS_TOKEN", "")
 
     def validate(self) -> None:
         if self.trading_mode not in {"paper", "live"}:

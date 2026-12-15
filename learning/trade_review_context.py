@@ -106,11 +106,18 @@ def build_trade_review_context(
         execution={
             "order_id": order.get("order_id"),
             "entry_timestamp": state.opened_at.isoformat(),
-            "entry_price": state.thesis.entry,
+            # Phase 2 Piece 20: the ACTUAL entry fill when recorded (the
+            # requested thesis price only for a pre-Piece-20 position), so
+            # (exit_price - entry_price) * quantity - total_costs == pnl.
+            "entry_price": state.entry_fill_price if state.entry_fill_price is not None else state.thesis.entry,
             "exit_timestamp": exit_timestamp.isoformat(),
             "exit_price": order.get("fill_price"),
             "quantity": state.thesis.quantity,
             "estimated_costs": order.get("estimated_costs"),
+            "entry_costs": state.entry_costs,
+            "total_costs": (state.entry_costs or 0.0) + (order.get("estimated_costs") or 0.0),
+            "entry_order_id": state.entry_order_id,
+            "exit_order_id": order.get("order_id"),
             "symbol": state.thesis.symbol,
         },
         outcome={

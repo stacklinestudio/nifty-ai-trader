@@ -47,3 +47,40 @@ def block_real_network(monkeypatch):
     # Production code often swallows notifier/provider exceptions, so a
     # blocked attempt could otherwise pass silently -- fail at teardown.
     assert attempts == [], f"test attempted real network access: {attempts}"
+
+
+_LOOPBACK = ("127.0.0.1", "::1", "localhost")
+
+
+@pytest.fixture(autouse=True)
+def block_external_network_allow_loopback(monkeypatch):
+    """Phase 2 Piece 20: the same hard guard for test modules that run the
+    REAL dashboard server (and a real browser) over loopback. Loopback TCP is
+    allowed -- the test's own server and Playwright's own driver plumbing --
+    and every non-loopback connection (Kite, Anthropic, Discord, Telegram)
+    is blocked and fails the test at teardown, exactly like
+    `block_real_network`. Import ONE of the two fixtures per test module."""
+    attempts: list[str] = []
+
+    def _blocked_request(self, method, url, *args, **kwargs):
+        from urllib.parse import urlsplit
+
+        host = urlsplit(url).hostname
+        if host in _LOOPBACK:
+            return _real_request(self, method, url, *args, **kwargs)
+        attempts.append(f"{method} {url}")
+        raise RealNetworkCallAttempted(f"test attempted a real HTTP call: {method} {url}")
+
+    _real_request = requests.sessions.Session.request
+    real_connect = socket.socket.connect
+
+    def _guarded_connect(self, address, *args, **kwargs):
+        if isinstance(address, tuple) and (address[0] in _LOOPBACK or address == ("10.255.255.255", 1)):
+            return real_connect(self, address, *args, **kwargs)
+        attempts.append(f"socket {address}")
+        raise RealNetworkCallAttempted(f"test attempted a real socket connection: {address}")
+
+    monkeypatch.setattr(requests.sessions.Session, "request", _blocked_request)
+    monkeypatch.setattr(socket.socket, "connect", _guarded_connect)
+    yield attempts
+    assert attempts == [], f"test attempted real network access: {attempts}"

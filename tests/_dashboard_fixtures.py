@@ -101,6 +101,22 @@ def seed_closed_trade(settings: Settings, at: datetime = DAY2, pnl_points: float
         closed_at=at + timedelta(minutes=20), exit_reason="TARGET"))
 
 
+def seed_canonical_trade(settings: Settings, at: datetime = DAY2, entry: float = 100.05, exit_: float = 109.95,
+                         quantity: int = 75, costs: float = 7.5, evidence_class: str | None = TEST_FIXTURE_EVIDENCE,
+                         exit_reason: str = "TAKE_PROFIT") -> dict:
+    """A canonical closed-trade outcome record shaped like
+    learning/trade_outcome.py::TradeOutcomeRecord.to_dict()."""
+    pnl = (exit_ - entry) * quantity - costs
+    payload = {"setup_type": "TREND_CONTINUATION", "direction": "CALL", "entry_price": entry, "exit_price": exit_,
+               "quantity": quantity, "total_costs": costs, "realized_pnl": pnl, "pnl": pnl, "exit_reason": exit_reason,
+               "entry_timestamp": (at - timedelta(minutes=20)).isoformat(), "exit_timestamp": at.isoformat(),
+               "entry_order_id": f"PAPER-entry-{at:%H%M}", "exit_order_id": f"PAPER-exit-{at:%H%M}"}
+    if evidence_class:
+        payload["evidence_class"] = evidence_class
+    MemoryStore(settings.database_path).append("trade", payload, at)
+    return payload
+
+
 def record_fixture_research(settings: Settings, ai_interpretation: dict | None = None) -> dict[str, Any]:
     """A real Piece 18 run on SYNTHETIC candles, recorded by the real
     record_report (stamped TEST_FIXTURE_EVIDENCE)."""
@@ -197,6 +213,6 @@ def fixture_world(tmp_path: Path) -> Settings:
 
 __all__ = [
     "DAY1", "DAY2", "MALICIOUS", "NOW", "TEST_FIXTURE_EVIDENCE", "append_memory", "dashboard_settings", "fetch",
-    "fixture_gate", "fixture_world", "record_fixture_research", "seed_closed_trade", "seed_event", "seed_ledger",
+    "fixture_gate", "fixture_world", "record_fixture_research", "seed_canonical_trade", "seed_closed_trade", "seed_event", "seed_ledger",
     "seed_signals", "serve",
 ]

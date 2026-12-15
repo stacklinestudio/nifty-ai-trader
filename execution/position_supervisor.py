@@ -73,6 +73,12 @@ class PositionState:
     # used by any decision logic, purely for later real reporting/review,
     # same as the two fields above.
     entry_decision_ledger_candidate_id: str | None = None
+    # Phase 2 Piece 20: the ACTUAL PaperBroker entry fill and its costs --
+    # realized P&L is computed from fills, not the requested entry price.
+    # None only for a position persisted before this field existed.
+    # Stop/target/trailing/MAE/MFE semantics still use thesis.entry.
+    entry_fill_price: float | None = None
+    entry_costs: float | None = None
 
     @classmethod
     def opening(

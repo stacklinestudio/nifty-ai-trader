@@ -76,7 +76,7 @@ from agents.research_agents import GlobalResearchAgent, NewsAgent
 from config import IST, Settings
 from data.calendar import NseCalendar
 from data.global_market import ContextValue
-from data.historical import KiteHistoricalData
+from data.historical import KiteHistoricalData, sanitize_live_candles
 from data.instruments import OptionInstrument, download_kite_nifty_options
 from data.market_data import KiteMarketData, parse_kite_timestamp, validate_quote
 from data.news import NewsItem
@@ -1102,6 +1102,9 @@ def build_live_context(
         candles = KiteHistoricalData(kite).candles(
             NIFTY_INDEX_TOKEN, now - timedelta(days=TECHNICAL_FEATURE_WINDOW_DAYS), now, interval="minute"
         )
+        # Phase 2 Piece 20: drop future/still-forming bars and duplicates;
+        # corrupt or stale candles raise and are treated as unavailable.
+        candles = sanitize_live_candles(candles, now, max(settings.stale_data_seconds, 120))
     except Exception as exc:  # noqa: BLE001 - no candles means no technical/ORB read; still return what we have.
         logger.warning("live_context_candles_unavailable error=%s", exc)
         candles = pd.DataFrame()

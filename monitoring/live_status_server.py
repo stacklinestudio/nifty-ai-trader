@@ -21,18 +21,20 @@ Handler`'s own default response for any of those is a real 501 Not
 Implemented. There is no route, anywhere, that can close or modify a
 position.
 
-Explicitly NOT exposed beyond the local network by anything here: the
-server binds `0.0.0.0` (every real local network interface) so another
-real device on the same real local network can reach it, but nothing
-in this module forwards a port, opens a tunnel, or does any cloud
-hosting -- reachability beyond the local network requires a deliberate,
-separate router/firewall action outside this code, and real
-authentication would be required before ever doing that on purpose.
+Network exposure (Phase 2 Piece 20): the server binds LOOPBACK
+(127.0.0.1, this machine only) by default. Local-network access is an
+explicit opt-in (DASHBOARD_BIND_HOST) that requires a DASHBOARD_ACCESS_TOKEN
+of at least DASHBOARD_MIN_TOKEN_CHARS characters; every non-loopback request
+must then authenticate on every route. Nothing here forwards a port, opens a
+tunnel or does any cloud hosting.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import logging
 import re
 import socket
 import threading
@@ -45,6 +47,8 @@ from typing import Any
 
 from config import IST, Settings
 from storage.database import Database
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_PORT = 8765
 REFRESH_SECONDS = 7
@@ -167,15 +171,69 @@ def real_local_ip() -> str:
         sock.close()
 
 
+# --- Phase 2 Piece 20: network exposure ---------------------------------
+#
+# Loopback by default. LAN binding is an explicit opt-in that REQUIRES a
+# strong access token; without one the server stays on loopback (never a
+# crash -- a misconfigured dashboard must not stop the trading day).
+LOOPBACK_HOST = "127.0.0.1"
+DASHBOARD_MIN_TOKEN_CHARS = 24
+AUTH_COOKIE_NAME = "nifty_dashboard_session"
+AUTH_QUERY_PARAM = "token"
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def is_loopback_address(address: str | None) -> bool:
+    if not address:
+        return False
+    address = address.removeprefix("::ffff:")
+    return address in _LOOPBACK_HOSTS or address.startswith("127.")
+
+
+def dashboard_token_valid(settings: Settings | None) -> bool:
+    token = (getattr(settings, "dashboard_access_token", "") or "").strip()
+    return len(token) >= DASHBOARD_MIN_TOKEN_CHARS
+
+
+def effective_bind_host(settings: Settings | None) -> str:
+    """The host the server will actually bind. A non-loopback request
+    without a valid token is downgraded to loopback (and logged, without
+    the token)."""
+    requested = (getattr(settings, "dashboard_bind_host", "") or LOOPBACK_HOST).strip()
+    if is_loopback_address(requested):
+        return LOOPBACK_HOST if requested == "localhost" else requested
+    if not dashboard_token_valid(settings):
+        logger.warning(
+            "dashboard_lan_binding_refused requested_host=%s reason=DASHBOARD_ACCESS_TOKEN missing or shorter "
+            "than %d characters; binding %s instead", requested, DASHBOARD_MIN_TOKEN_CHARS, LOOPBACK_HOST,
+        )
+        return LOOPBACK_HOST
+    return requested
+
+
+def _session_value(token: str) -> str:
+    """The cookie carries an HMAC of the token, never the token itself."""
+    return hmac.new(token.encode("utf-8"), b"nifty-dashboard-session-v1", hashlib.sha256).hexdigest()
+
+
+def _url_host(settings: Settings, ip: str | None) -> str:
+    if ip:
+        return ip
+    # A loopback-bound server is unreachable from any other device, so a
+    # LAN address in a notification link would be a dead link.
+    return LOOPBACK_HOST if is_loopback_address(effective_bind_host(settings)) else real_local_ip()
+
+
 def live_status_url(settings: Settings, ip: str | None = None) -> str:
-    return f"http://{ip or real_local_ip()}:{settings.live_status_port}{LIVE_PATH}"
+    return f"http://{_url_host(settings, ip)}:{settings.live_status_port}{LIVE_PATH}"
 
 
 def dashboard_url(settings: Settings, ip: str | None = None) -> str:
     """Final Brief: the one-page Command Center dashboard's own real
-    local-network URL -- same host/port as `live_status_url`, different
-    path."""
-    return f"http://{ip or real_local_ip()}:{settings.live_status_port}/dashboard"
+    URL -- same host/port as `live_status_url`, different path. Piece 20:
+    the host follows the real binding (loopback by default). The access
+    token is NEVER placed in this URL (it would land in chat history)."""
+    return f"http://{_url_host(settings, ip)}:{settings.live_status_port}/dashboard"
 
 
 def build_mock_demo_position(now: datetime | None = None) -> dict[str, Any]:
@@ -2601,7 +2659,9 @@ body {{
 </html>"""
 
 
-def _make_handler(database: Database, settings: Settings | None = None) -> type[BaseHTTPRequestHandler]:
+def _make_handler(
+    database: Database, settings: Settings | None = None, require_auth_for_loopback: bool = False
+) -> type[BaseHTTPRequestHandler]:
     """A fresh handler class bound to `database`/`settings` via closure --
     avoids a module-level mutable global, and lets tests point a real
     server at an isolated real tmp_path database. `settings` is optional
@@ -2653,6 +2713,10 @@ def _make_handler(database: Database, settings: Settings | None = None) -> type[
 
     class _LiveStatusHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
+            # Phase 2 Piece 20: one gate in front of EVERY route (pages,
+            # every /api/*, static files) -- there is no path that skips it.
+            if not self._authorize():
+                return
             if self.path == LIVE_PATH:
                 view = current_position_view(database)
                 self._respond_html(render_page(view))
@@ -2711,6 +2775,55 @@ def _make_handler(database: Database, settings: Settings | None = None) -> type[
             status, body = handle_analytics_request(parts.path, parts.query, _analytics_context, analytics_cache)
             self._respond_json(body, status=status)
 
+        def _authorize(self) -> bool:
+            """Loopback clients (this machine) need no token. Any other
+            client must present the session cookie, an `Authorization:
+            Bearer` header, or `?token=` once (exchanged for an HttpOnly,
+            SameSite=Strict cookie and redirected to a token-free URL).
+            Comparisons are constant-time; nothing is echoed or logged."""
+            if is_loopback_address(self.client_address[0]) and not require_auth_for_loopback:
+                return True
+            token = (getattr(settings, "dashboard_access_token", "") or "").strip()
+            if not dashboard_token_valid(settings):
+                self._deny(403, "dashboard access is restricted to this machine")
+                return False
+            session = _session_value(token)
+            cookies = self.headers.get("Cookie", "") or ""
+            for part in cookies.split(";"):
+                name, _, value = part.strip().partition("=")
+                if name == AUTH_COOKIE_NAME and hmac.compare_digest(value, session):
+                    return True
+            auth = self.headers.get("Authorization", "") or ""
+            if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip(), token):
+                return True
+            from urllib.parse import parse_qsl, urlencode, urlsplit
+
+            parts = urlsplit(self.path)
+            pairs = parse_qsl(parts.query, keep_blank_values=True)
+            offered = [v for k, v in pairs if k == AUTH_QUERY_PARAM]
+            if len(offered) == 1 and hmac.compare_digest(offered[0], token):
+                rest = urlencode([(k, v) for k, v in pairs if k != AUTH_QUERY_PARAM])
+                self.send_response(303)
+                self.send_header("Location", parts.path + (f"?{rest}" if rest else ""))
+                self.send_header(
+                    "Set-Cookie", f"{AUTH_COOKIE_NAME}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200"
+                )
+                self.send_header("Content-Length", "0")
+                self._send_no_cache_headers()
+                self.end_headers()
+                return False
+            self._deny(401, "authentication required")
+            return False
+
+        def _deny(self, status: int, message: str) -> None:
+            body = json.dumps({"error": message}).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self._send_no_cache_headers()
+            self.end_headers()
+            self.wfile.write(body)
+
         def _respond_static_font(self, filename: str) -> None:
             # A real, deliberate allowlist -- never a raw path join --
             # so this GET-only route can never be tricked into reading
@@ -2768,12 +2881,19 @@ def _make_handler(database: Database, settings: Settings | None = None) -> type[
 
 
 def build_live_status_server(
-    database: Database, settings: Settings | None = None, port: int = DEFAULT_PORT
+    database: Database,
+    settings: Settings | None = None,
+    port: int = DEFAULT_PORT,
+    require_auth_for_loopback: bool = False,
 ) -> ThreadingHTTPServer:
-    """Binds every real local network interface (`0.0.0.0`) -- reachable
-    from another real device on the same real local network, never
-    beyond it (see the module docstring's explicit scope boundary)."""
-    return ThreadingHTTPServer(("0.0.0.0", port), _make_handler(database, settings))
+    """Phase 2 Piece 20: binds `effective_bind_host(settings)` -- loopback
+    (this machine only) by default; a LAN address only when explicitly
+    configured WITH a valid DASHBOARD_ACCESS_TOKEN, in which case every
+    non-loopback request must authenticate (see _authorize).
+    `require_auth_for_loopback` exists only so tests can exercise the
+    token gate over loopback; production never sets it."""
+    host = effective_bind_host(settings)
+    return ThreadingHTTPServer((host, port), _make_handler(database, settings, require_auth_for_loopback))
 
 
 def run_live_status_server_in_background(

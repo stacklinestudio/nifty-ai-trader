@@ -643,7 +643,8 @@ def build_command_panel(ctx: AnalyticsContext, db: _ReadOnlyDB, params: dict[str
     gate = _gate(ctx)
     lo, hi = _day_bounds(ctx.today)
     signals_today = db.count("signals", "WHERE timestamp >= ? AND timestamp < ?", (lo, hi))
-    closed_today = db.count("trades", "WHERE closed_at >= ? AND closed_at < ?", (lo, hi))
+    closed_today_records = canonical_trades(db, (lo, hi))
+    closed_today = len(closed_today_records)
     regime, regime_ts = _current_regime(db)
     ledger = _latest_ledger(db)
     positions, pos_reason = _positions(ctx)
@@ -653,7 +654,7 @@ def build_command_panel(ctx: AnalyticsContext, db: _ReadOnlyDB, params: dict[str
         "signal": _max_ts(db, "signals"),
         "decision_ledger": _max_ts(db, "decision_ledger"),
         "audit_event": _max_ts(db, "audit_events"),
-        "trade_opened": _max_ts(db, "trades", "opened_at"),
+        "trade_closed": (canonical_trades(db) or [{}])[0].get("recorded_at"),
     }
     store = BoundedMemoryReader(db)
     if regime:
@@ -690,7 +691,9 @@ def build_command_panel(ctx: AnalyticsContext, db: _ReadOnlyDB, params: dict[str
         ]),
         _kv("Today", [
             ("Signals recorded today", signals_today if signals_today is not None else UNAVAILABLE),
-            ("Closed trades today (trades table)", closed_today if closed_today is not None else UNAVAILABLE),
+            ("Closed trades today (canonical outcome records)", closed_today),
+            *[(f"  of which {EVIDENCE_LABELS.get(k, k)}", v) for k, v in
+              sorted(Counter(t["evidence_class"] for t in closed_today_records).items())],
             ("Open positions", len(positions) if positions is not None else f"{UNAVAILABLE} — {pos_reason}"),
             ("Realised P&L today (session state)",
              _signed(session.get("realized_pnl")) if session else f"{UNAVAILABLE} — no session state recorded today"),
@@ -704,7 +707,7 @@ def build_command_panel(ctx: AnalyticsContext, db: _ReadOnlyDB, params: dict[str
             ("Latest signal", latest["signal"] or NO_DATA),
             ("Latest decision-ledger entry", latest["decision_ledger"] or NO_DATA),
             ("Latest audit event", latest["audit_event"] or NO_DATA),
-            ("Latest trade opened", latest["trade_opened"] or NO_DATA),
+            ("Latest closed trade (canonical outcome)", latest["trade_closed"] or NO_DATA),
         ]),
         _headroom_kv(headroom),
         _table("Latest operational errors (SYSTEM_ERROR events)", ["Time", "Agent", "Summary"],
@@ -740,14 +743,57 @@ def _recent_events(db: _ReadOnlyDB, types: tuple[str, ...], limit: int) -> list[
     return out
 
 
+# One exit event per close (agents/orchestrator.py::_EXIT_REASON_TO_EVENT).
+# TRADE_COMPLETED is emitted by the post-trade review of the SAME close, so it
+# is shown on its own row and never added to the close count.
+_EXIT_EVENTS = ("TAKE_PROFIT", "STOP_LOSS", "THESIS_INVALIDATED", "FORCED_EXIT")
 _LIFECYCLE = (
-    ("SIGNAL_CREATED", "Signal created (event)"),
-    ("RISK_REJECTED", "Rejected by risk/validation (event)"),
-    ("RISK_APPROVED", "Approved by risk (event)"),
-    ("PAPER_ORDER_SENT", "Order submitted (paper)"),
-    ("PAPER_FILL", "Order filled / position opened (paper)"),
-    ("TRADE_COMPLETED", "Position closed (event)"),
+    (("SIGNAL_CREATED",), "Signal created (event)"),
+    (("RISK_REJECTED",), "Rejected by risk/validation (event)"),
+    (("RISK_APPROVED",), "Approved by risk (event)"),
+    (("PAPER_ORDER_SENT",), "Order submitted (paper)"),
+    (("PAPER_FILL",), "Order filled / position opened (paper)"),
+    (_EXIT_EVENTS, "Position closed (exit events)"),
+    (("TRADE_COMPLETED",), "Post-trade review recorded (event)"),
 )
+# Canonical closed-trade outcomes: the "trade" MemoryStore records written
+# at close (learning/trade_outcome.py). Phase 2 Piece 20: the legacy
+# `trades` SQL table is NOT written by the live path (learning/
+# trade_outcome.py documents it as dead), so it is never used as the source
+# of closed trades here.
+CANONICAL_TRADE_SCAN = 500
+
+
+def canonical_trades(db: _ReadOnlyDB, bounds: tuple[str, str] | None = None) -> list[dict[str, Any]]:
+    """Bounded read of canonical outcome records, newest first. `bounds`
+    filters on the record's own timestamp (the close time)."""
+    out = []
+    for r in db.memory(MT_TRADE, CANONICAL_TRADE_SCAN):
+        if bounds and not (bounds[0] <= r["timestamp"] < bounds[1]):
+            continue
+        p = r["payload"]
+        out.append({
+            "recorded_at": r["timestamp"], "evidence_class": evidence_class_of(p),
+            "setup_type": p.get("setup_type"), "direction": p.get("direction"),
+            "entry_price": p.get("entry_price"), "exit_price": p.get("exit_price"),
+            "quantity": p.get("quantity"), "realized_pnl": p.get("realized_pnl", p.get("pnl")),
+            "total_costs": p.get("total_costs"), "exit_reason": p.get("exit_reason"),
+            "entry_timestamp": p.get("entry_timestamp"), "exit_timestamp": p.get("exit_timestamp"),
+            "entry_order_id": p.get("entry_order_id"), "exit_order_id": p.get("exit_order_id"),
+        })
+    return out
+
+
+def _pnl_by_class(trades: list[dict[str, Any]]) -> list[tuple[str, Any]]:
+    """Per evidence class, never pooled: count + summed realized P&L."""
+    rows: list[tuple[str, Any]] = []
+    for cls in sorted({t["evidence_class"] for t in trades}):
+        members = [t for t in trades if t["evidence_class"] == cls]
+        pnls = [t["realized_pnl"] for t in members if isinstance(t["realized_pnl"], (int, float))]
+        label = EVIDENCE_LABELS.get(cls, cls)
+        rows.append((f"Closed trades — {label}", len(members)))
+        rows.append((f"Realised net P&L — {label}", _signed(sum(pnls)) if pnls else UNAVAILABLE))
+    return rows
 
 
 def build_trading_panel(ctx: AnalyticsContext, db: _ReadOnlyDB, params: dict[str, Any]) -> dict[str, Any]:
@@ -773,30 +819,36 @@ def build_trading_panel(ctx: AnalyticsContext, db: _ReadOnlyDB, params: dict[str
     page = {"limit": limit, "offset": offset, "total": signals_total, "next_offset": next_offset,
             "prev_offset": max(0, offset - limit) if offset > 0 else None}
 
-    lifecycle = []
+    lifecycle, order_rows = [], []
     if db.has("audit_events"):
-        types = tuple(t for t, _ in _LIFECYCLE)
+        types = tuple(t for group, _ in _LIFECYCLE for t in group)
         marks = ",".join("?" for _ in types)
+        range_sql = "AND timestamp >= ? AND timestamp < ? " if bounds else ""
         counts = dict(db.rows(
-            f"SELECT event_type, COUNT(*) FROM audit_events WHERE event_type IN ({marks}) "
-            + ("AND timestamp >= ? AND timestamp < ? " if bounds else "") + "GROUP BY event_type",
-            (*types, *(bounds or ()))))
-        lifecycle = [[label, counts.get(t, 0), "audit_events." + t] for t, label in _LIFECYCLE]
+            f"SELECT event_type, COUNT(*) FROM audit_events WHERE event_type IN ({marks}) {range_sql}"
+            "GROUP BY event_type", (*types, *(bounds or ()))))
+        lifecycle = [[label, sum(counts.get(t, 0) for t in group), "audit_events." + "/".join(group)]
+                     for group, label in _LIFECYCLE]
+        order_types = ("PAPER_ORDER_SENT", "PAPER_FILL", *_EXIT_EVENTS)
+        omarks = ",".join("?" for _ in order_types)
+        for ts, etype, output in db.rows(
+            f"SELECT timestamp, event_type, output_summary FROM audit_events WHERE event_type IN ({omarks}) "
+            f"{range_sql}ORDER BY timestamp DESC LIMIT ?", (*order_types, *(bounds or ()), limit)):
+            o = db.json(output)
+            order_rows.append([ts, etype, o.get("order_id") or UNAVAILABLE, o.get("entry_order_id") or "—",
+                               o.get("fill_price", o.get("exit")) if o.get("fill_price", o.get("exit")) is not None
+                               else "—", _signed(o.get("pnl")) if isinstance(o.get("pnl"), (int, float)) else "—"])
     positions, pos_reason = _positions(ctx)
 
-    trade_rows, closed = [], 0
-    if db.has("trades"):
-        twhere, targs = ("WHERE opened_at >= ? AND opened_at < ?", bounds) if bounds else ("", ())
-        closed = db.count("trades", (twhere + (" AND " if twhere else "WHERE ") + "closed_at IS NOT NULL"), targs) or 0
-        for (order_id, symbol, side, qty, entry, exit_price, opened, closed_at, reason, net) in db.rows(
-            f"SELECT order_id, symbol, side, quantity, entry_price, exit_price, opened_at, closed_at, exit_reason, "
-            f"net_pnl FROM trades {twhere} ORDER BY opened_at DESC LIMIT ?", (*targs, limit)):
-            trade_rows.append([symbol, side, qty, entry, exit_price if closed_at else "OPEN", opened, closed_at or "OPEN",
-                               _signed(net) if closed_at and net is not None else UNAVAILABLE if closed_at else "OPEN",
-                               f"{UNAVAILABLE} (not recorded separately)", "CLOSED" if closed_at else "OPEN",
-                               reason or UNAVAILABLE])
-
-    trade_classes = Counter(evidence_class_of(r["payload"]) for r in db.memory(MT_TRADE, 500))
+    trades = canonical_trades(db, bounds)
+    closed = len(trades)
+    trade_rows = [[t["exit_timestamp"] or t["recorded_at"], t["setup_type"], t["direction"], t["entry_price"],
+                   t["exit_price"], t["quantity"] if t["quantity"] is not None else UNAVAILABLE,
+                   _signed(t["realized_pnl"]) if isinstance(t["realized_pnl"], (int, float)) else UNAVAILABLE,
+                   t["total_costs"] if t["total_costs"] is not None else f"{UNAVAILABLE} (not recorded)",
+                   t["exit_reason"], EVIDENCE_LABELS.get(t["evidence_class"], t["evidence_class"]),
+                   t["entry_order_id"] or UNAVAILABLE, t["exit_order_id"] or UNAVAILABLE]
+                  for t in trades[:limit]]
     banners = []
     if closed == 0:
         banners.append(_banner("info", NO_CLOSED_TRADES))
@@ -805,32 +857,35 @@ def build_trading_panel(ctx: AnalyticsContext, db: _ReadOnlyDB, params: dict[str
     blocks = [
         _table("Lifecycle stages (each from its own recorded source)", ["Stage", "Count", "Source"], lifecycle,
                "NO RECORDED EVENTS"),
-        _kv("Positions", [
+        _kv("Positions & realised P&L (canonical outcome records; never pooled across evidence classes)", [
             ("Open positions", len(positions) if positions is not None else f"{UNAVAILABLE} — {pos_reason}"),
-            ("Closed trades (trades table)", closed),
-            ("Closed-trade win rate", NO_CLOSED_TRADES if closed == 0 else "not shown here — see learning panel"),
+            ("Closed trades (all evidence classes, listed separately below)", closed),
+            ("Closed-trade win rate", NO_CLOSED_TRADES if closed == 0 else "not shown — see learning panel"),
+            *_pnl_by_class(trades),
         ]),
         _table("Current positions", ["Symbol", "Direction", "Qty", "Entry", "LTP", "Stop", "Target", "Unrealised", "Opened"],
                [[p.get("symbol"), p.get("direction"), p.get("quantity"), p.get("entry"), p.get("current_ltp"),
                  p.get("current_stop"), p.get("target"), _signed(p.get("unrealized_pnl")), p.get("opened_at")]
                 for p in (positions or [])], "NO OPEN POSITION" if positions is not None else UNAVAILABLE),
-        _table("Trade history (trades table)", ["Symbol", "Side", "Qty", "Entry", "Exit", "Opened", "Closed",
-                                                "Net P&L", "Brokerage/charges", "Status", "Exit reason"],
-               trade_rows, NO_CLOSED_TRADES),
+        _table("Closed trades (canonical outcome records)", [
+            "Closed", "Setup", "Direction", "Entry fill", "Exit fill", "Qty", "Net P&L", "Costs (entry+exit, paper model)",
+            "Exit reason", "Evidence class", "Entry order", "Exit order"], trade_rows, NO_CLOSED_TRADES),
+        _table("Paper order history (order / fill / exit events)", ["Time", "Event", "Order", "Entry order",
+                                                                     "Fill / exit price", "P&L"],
+               order_rows, "NO PAPER ORDERS RECORDED"),
         _table(f"Signal history ({SIGNALS_NOT_TRADES})", ["Time", "Direction", "Confidence", "Setup", "Regime",
                                                           "Outcome"], signal_rows, "NO RECORDED SIGNALS", page=page),
-        _kv("Trade-record provenance (learning memory 'trade' records)",
-            [(EVIDENCE_LABELS.get(k, k), v) for k, v in sorted(trade_classes.items())] or [("Trade records", 0)]),
     ]
     status = STATUS_OK if signals_total or closed or positions else STATUS_NO_DATA
     return {
         "meta": _meta(status, ctx.now, evidence_class=INSUFFICIENT_EVIDENCE, data_as_of=_max_ts(db, "signals"),
-                      reason="signal and trades-table rows carry no evidence_class stamp" if signals_total else None,
-                      limitations=[("Signal rows and trades-table rows are not provenance-stamped; shown as "
-                                    f"{PROVENANCE_MISSING}, never as production performance."),
-                                   "Brokerage/charges are not recorded separately by the PaperBroker."]),
+                      reason="signal rows carry no evidence_class stamp" if signals_total else None,
+                      limitations=[(f"Signal rows are not provenance-stamped; shown as {PROVENANCE_MISSING}, never "
+                                    "as production performance. Closed trades carry their own per-record class."),
+                                   "Costs are the PaperBroker's modelled estimate, not broker statements.",
+                                   "The legacy `trades` SQL table is not written by the live path and is not read."]),
         "data": {"signals_total": signals_total, "closed_trades": closed, "page": page,
-                 "trade_record_classes": dict(trade_classes)},
+                 "trade_record_classes": dict(Counter(t["evidence_class"] for t in trades))},
         "view": {"banners": banners, "blocks": blocks},
     }
 
@@ -911,7 +966,7 @@ def _history_window(db: _ReadOnlyDB, params: dict[str, Any]) -> tuple[date | Non
     if end and not start:
         return end - timedelta(days=DEFAULT_HISTORY_DAYS - 1), end
     latest = max((t for t in (_max_ts(db, "signals"), _max_ts(db, "decision_ledger"), _max_ts(db, "audit_events"),
-                              _max_ts(db, "trades", "opened_at")) if t), default=None)
+                              (canonical_trades(db) or [{}])[0].get("recorded_at")) if t), default=None)
     if latest is None:
         return None, None
     last_day = date.fromisoformat(latest[:10])
@@ -975,7 +1030,8 @@ def build_learning_panel(ctx: AnalyticsContext, db: _ReadOnlyDB, params: dict[st
     if db.has("signals"):
         signal_days = int(db.one("SELECT COUNT(DISTINCT substr(timestamp, 1, 10)) FROM signals")[0] or 0)
     signals_total = db.count("signals") or 0
-    closed = db.count("trades", "WHERE closed_at IS NOT NULL") or 0
+    # Only REAL_PRODUCTION closed trades count toward the 20-trade rule (Piece 16).
+    closed = sum(1 for t in canonical_trades(db) if t["evidence_class"] == REAL_PRODUCTION_EVIDENCE)
     banners = [_banner("warn", "Underlying direction hit is not option P&L. Confidence-score analysis is not "
                                "probability calibration.")]
     blocks: list[dict[str, Any]] = []
@@ -989,7 +1045,7 @@ def build_learning_panel(ctx: AnalyticsContext, db: _ReadOnlyDB, params: dict[st
             ("Evaluated signal count", f"{UNAVAILABLE} — run `learning-analysis --record` to record an evaluation"),
             ("Signals recorded", signals_total),
             ("Distinct trading days with signals", f"{signal_days} of {MIN_INDEPENDENT_DAYS} required"),
-            ("Closed trades", f"{closed} of {MIN_INDEPENDENT_TRADES} required"),
+            ("Closed trades (REAL_PRODUCTION)", f"{closed} of {MIN_INDEPENDENT_TRADES} required"),
         ]))
     else:
         a = report_row["payload"]
@@ -1386,21 +1442,27 @@ def build_history_panel(ctx: AnalyticsContext, db: _ReadOnlyDB, params: dict[str
                                      "timestamp >= ? AND timestamp < ? AND event_type IN ('RISK_REJECTED','SYSTEM_ERROR')"
                                      " GROUP BY d, event_type", (lo, hi)):
             daily.setdefault(day, {})[etype] = n
-    closed_rows = []
-    if db.has("trades"):
-        for day, n, pnl in db.rows("SELECT substr(closed_at,1,10) d, COUNT(*), SUM(net_pnl) FROM trades WHERE "
-                                   "closed_at >= ? AND closed_at < ? GROUP BY d ORDER BY d", (lo, hi)):
-            daily.setdefault(day, {})["closed"] = n
-            daily[day]["pnl"] = pnl
-            closed_rows.append((day, pnl or 0.0))
+    # Closed trades from canonical outcome records, grouped per evidence
+    # class -- never one blended P&L figure across classes.
+    by_class_day: dict[tuple[str, str], list[float]] = {}
+    for t in canonical_trades(db, (lo, hi)):
+        day = (t["exit_timestamp"] or t["recorded_at"])[:10]
+        pnl = t["realized_pnl"] if isinstance(t["realized_pnl"], (int, float)) else 0.0
+        by_class_day.setdefault((t["evidence_class"], day), []).append(pnl)
+        daily.setdefault(day, {})
+    for (cls, day), pnls in by_class_day.items():
+        daily[day].setdefault("closed", []).append(
+            f"{EVIDENCE_LABELS.get(cls, cls).split(' ')[0]}: {len(pnls)} ({_signed(sum(pnls))})")
     rows = [[d, v.get("signals", 0), v.get("max_conf"), v.get("RISK_REJECTED", 0), v.get("SYSTEM_ERROR", 0),
-             v.get("closed", 0), _signed(v.get("pnl")) if v.get("closed") else NO_CLOSED_TRADES]
+             "; ".join(sorted(v["closed"])) if v.get("closed") else NO_CLOSED_TRADES]
             for d, v in sorted(daily.items(), reverse=True)]
-    drawdown_rows, equity, peak = [], 0.0, 0.0
-    for day, pnl in closed_rows:
-        equity += pnl
-        peak = max(peak, equity)
-        drawdown_rows.append([day, _signed(equity), _signed(equity - peak)])
+    drawdown_rows = []
+    for cls in sorted({c for c, _ in by_class_day}):
+        equity, peak = 0.0, 0.0
+        for day in sorted(d for c, d in by_class_day if c == cls):
+            equity += sum(by_class_day[(cls, day)])
+            peak = max(peak, equity)
+            drawdown_rows.append([EVIDENCE_LABELS.get(cls, cls), day, _signed(equity), _signed(equity - peak)])
     strategy_rows = []
     if db.has("decision_ledger"):
         strategy_rows = [[k or "NONE", v] for k, v in db.rows(
@@ -1420,9 +1482,9 @@ def build_history_panel(ctx: AnalyticsContext, db: _ReadOnlyDB, params: dict[str
                         if not params else "explicit filter")]),
         _table("Daily activity (each column from its own source; never one blended metric)",
                ["Day", f"Signals ({SIGNALS_NOT_TRADES})", "Max signal confidence", "Rejections", "System errors",
-                "Closed trades", "Closed-trade net P&L"], rows, NO_DATA),
-        _table("Closed-trade equity & drawdown (trades table only)", ["Day", "Cumulative net P&L", "Drawdown"],
-               drawdown_rows, NO_CLOSED_TRADES),
+                "Closed trades by evidence class (count, net P&L)"], rows, NO_DATA),
+        _table("Closed-trade equity & drawdown (canonical outcomes, per evidence class)",
+               ["Evidence class", "Day", "Cumulative net P&L", "Drawdown"], drawdown_rows, NO_CLOSED_TRADES),
         _table("Strategy activity (decision-ledger winning setup; candidates, not trades)", ["Setup", "Entries"],
                strategy_rows, NO_DATA),
         _bars("Market regime distribution (decision ledger)", "entries per detected regime",

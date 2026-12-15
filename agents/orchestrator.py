@@ -160,6 +160,23 @@ class _CycleState:
     order: dict[str, Any] | None = None
 
 
+def realized_pnl_from_fills(state: PositionState, exit_order: dict[str, Any]) -> float:
+    """Phase 2 Piece 20: realized P&L from the PaperBroker's own fills --
+    (exit fill - entry fill) x quantity - entry costs - exit costs. Before
+    this, P&L used the REQUESTED entry price and ignored entry costs, which
+    overstated every trade by the entry slippage and entry costs (and so
+    understated the day's loss against max_daily_loss). A position persisted
+    before entry fills were recorded falls back to the previous formula."""
+    quantity = state.thesis.quantity
+    if state.entry_fill_price is None:
+        return (exit_order["fill_price"] - state.thesis.entry) * quantity - exit_order["estimated_costs"]
+    return (
+        (exit_order["fill_price"] - state.entry_fill_price) * quantity
+        - (state.entry_costs or 0.0)
+        - exit_order["estimated_costs"]
+    )
+
+
 class Orchestrator:
     """Each stage publishes an event on completion; the next stage is a bus
     subscriber reacting to that event, not a direct call from the previous
@@ -809,6 +826,11 @@ class Orchestrator:
             cycle.instrument_token,
             cycle.decision_ledger_candidate_id,
         )
+        # Phase 2 Piece 20: record the ACTUAL entry fill (requested price +
+        # adverse slippage) and its costs, so the realized P&L computed at
+        # close agrees with the PaperBroker's own fill records.
+        state.entry_fill_price = cycle.order.get("fill_price")
+        state.entry_costs = cycle.order.get("estimated_costs")
         # Phase 2 Piece 12: a real bug found by this piece's own failure-
         # injection testing -- this call was completely unwrapped. The
         # real order has ALREADY filled (paper_broker.place_order, inside
@@ -1066,9 +1088,7 @@ class Orchestrator:
         order = self.paper_broker.place_order(
             state.thesis.symbol, "SELL", state.thesis.quantity, result.exit_price, now, result.reason
         )
-        pnl = (order["fill_price"] - state.thesis.entry) * state.thesis.quantity - order[
-            "estimated_costs"
-        ]
+        pnl = realized_pnl_from_fills(state, order)
         self.limits.register_close(pnl)
         if state.entry_order_id:
             # Phase 2 Piece 12: a real bug found by this piece's own
@@ -1138,6 +1158,8 @@ class Orchestrator:
                 "entry_order_id": state.entry_order_id,
                 "reason": result.reason,
                 "entry": state.thesis.entry,
+                # Phase 2 Piece 20, additive: the actual entry fill P&L uses.
+                "entry_fill": state.entry_fill_price,
                 "exit": order["fill_price"],
                 "pnl": pnl,
                 "mae": state.mae,

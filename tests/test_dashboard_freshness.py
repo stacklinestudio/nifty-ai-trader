@@ -32,6 +32,9 @@ from monitoring.live_status_server import (
     build_live_status_server,
 )
 from storage.database import Database
+from tests._network_guard import (
+    block_external_network_allow_loopback,  # noqa: F401 - autouse guard (Piece 20)
+)
 
 NOW = datetime(2026, 9, 10, 10, 0, 0, tzinfo=IST)
 

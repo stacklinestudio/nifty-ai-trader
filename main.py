@@ -1223,7 +1223,8 @@ def main() -> int:
         url = live_status_url(settings)
         print(f"Live position status page: {url}")
         print(f"Command Center dashboard: {dashboard_url(settings)}")
-        print("Local network only -- never exposed beyond it. Ctrl+C to stop.")
+        print("Loopback (this machine) by default; local-network access only with DASHBOARD_BIND_HOST + "
+              "DASHBOARD_ACCESS_TOKEN. Never exposed beyond the local network. Ctrl+C to stop.")
         server = build_live_status_server(database, settings, settings.live_status_port)
         try:
             server.serve_forever()

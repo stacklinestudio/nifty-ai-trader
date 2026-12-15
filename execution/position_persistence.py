@@ -86,6 +86,8 @@ def position_state_to_dict(state: PositionState) -> dict[str, Any]:
         "entry_validation_reasons": list(state.entry_validation_reasons),
         "entry_instrument_token": state.entry_instrument_token,
         "entry_decision_ledger_candidate_id": state.entry_decision_ledger_candidate_id,
+        "entry_fill_price": state.entry_fill_price,
+        "entry_costs": state.entry_costs,
     }
 
 
@@ -110,4 +112,7 @@ def position_state_from_dict(data: dict[str, Any]) -> PositionState:
         tuple(data.get("entry_validation_reasons", ())),
         data.get("entry_instrument_token"),
         data.get("entry_decision_ledger_candidate_id"),
+        # Phase 2 Piece 20: absent from rows persisted before it existed.
+        data.get("entry_fill_price"),
+        data.get("entry_costs"),
     )

@@ -44,6 +44,7 @@ from tests._dashboard_fixtures import (
     fixture_gate,
     fixture_world,
     record_fixture_research,
+    seed_canonical_trade,
     seed_closed_trade,
     seed_event,
     serve,
@@ -94,7 +95,7 @@ def test_empty_database_shows_exact_honest_empty_states(tmp_path):
     trading = _panel(settings, "trading")
     assert da.NO_CLOSED_TRADES in _banners(trading)
     assert _kv(trading, "Positions")["Closed-trade win rate"] == "NO CLOSED TRADES"
-    assert _table(trading, "Trade history")["empty"] == "NO CLOSED TRADES"
+    assert _table(trading, "Closed trades (canonical")["empty"] == "NO CLOSED TRADES"
     assert trading["meta"]["status"] == "NO_DATA"
 
     research = _panel(settings, "research")
@@ -109,7 +110,7 @@ def test_empty_database_shows_exact_honest_empty_states(tmp_path):
     assert "INSUFFICIENT_DATA" in _banners(learning)
     kv = _kv(learning, "Learning evidence")
     assert kv["Distinct trading days with signals"] == "0 of 20 required"
-    assert kv["Closed trades"] == "0 of 20 required"
+    assert kv["Closed trades (REAL_PRODUCTION)"] == "0 of 20 required"
 
     for panel in da.PANELS:  # never a crash, never a fabricated number
         out = _panel(settings, panel)
@@ -142,15 +143,21 @@ def test_unavailable_is_never_rendered_as_zero(tmp_path):
     assert da._fmt(None) == "UNAVAILABLE" and da._fmt(0) == "0"
 
 
-def test_closed_trade_shows_net_pnl_and_charges_unavailable(tmp_path):
+def test_closed_trades_come_from_canonical_outcome_records_not_the_dead_trades_table(tmp_path):
     settings = fixture_world(tmp_path)
-    seed_closed_trade(settings, pnl_points=10.0)
+    seed_closed_trade(settings, pnl_points=10.0)  # legacy `trades` table row only -- never written live
     out = _panel(settings, "trading")
-    row = _table(out, "Trade history")["rows"][0]
-    assert row[9] == "CLOSED"
-    assert row[8] == "UNAVAILABLE (not recorded separately)"
-    assert row[7].startswith("+")
+    assert da.NO_CLOSED_TRADES in _banners(out)
+    payload = seed_canonical_trade(settings)
+    out = _panel(settings, "trading")
     assert da.NO_CLOSED_TRADES not in _banners(out)
+    row = _table(out, "Closed trades (canonical")["rows"][0]
+    assert row[3:7] == ["100.05", "109.95", "75", f"{payload['realized_pnl']:+,.2f}"]
+    assert row[7] == "7.50" and row[9] == "TEST_FIXTURE"
+    kv = _kv(out, "Positions")
+    assert kv["Closed trades — TEST_FIXTURE"] == "1"
+    assert kv["Realised net P&L — TEST_FIXTURE"] == f"{payload['realized_pnl']:+,.2f}"
+    assert kv["Closed-trade win rate"] == "not shown — see learning panel"
 
 
 # --- provenance -------------------------------------------------------------
@@ -164,9 +171,10 @@ def test_unstamped_records_are_insufficient_evidence_never_production(tmp_path):
     assert REAL_PRODUCTION_EVIDENCE not in out["meta"]["evidence_label"]
     append_memory(settings, "trade", {"pnl": 1.0})  # unstamped
     append_memory(settings, "trade", {"pnl": 2.0, "evidence_class": TEST_FIXTURE_EVIDENCE})
-    classes = _kv(_panel(settings, "trading"), "Trade-record provenance")
-    assert classes["TEST_FIXTURE"] == "1"
-    assert classes["INSUFFICIENT_EVIDENCE — PROVENANCE MISSING"] == "1"
+    classes = _kv(_panel(settings, "trading"), "Positions")
+    assert classes["Closed trades — TEST_FIXTURE"] == "1"
+    assert classes["Closed trades — INSUFFICIENT_EVIDENCE — PROVENANCE MISSING"] == "1"
+    assert "Closed trades — REAL_PRODUCTION (paper-executed on live data; not real money)" not in classes
 
 
 def test_research_evidence_class_comes_from_the_record_stamp(tmp_path):
@@ -385,7 +393,7 @@ def test_history_panel_keeps_evidence_classes_apart_and_filters_by_date(tmp_path
     out = _panel(settings, "history")
     daily = _table(out, "Daily activity")
     assert [r[0] for r in daily["rows"]] == ["2026-09-08", "2026-09-07"]
-    assert all(r[6] == "NO CLOSED TRADES" for r in daily["rows"])
+    assert all(r[5] == "NO CLOSED TRADES" for r in daily["rows"])
     assert _table(out, "Closed-trade equity")["empty"] == "NO CLOSED TRADES"
     one_day = _panel(settings, "history", {"start": date(2026, 9, 7), "end": date(2026, 9, 7)})
     assert [r[0] for r in _table(one_day, "Daily activity")["rows"]] == ["2026-09-07"]

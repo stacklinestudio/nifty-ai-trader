@@ -18,6 +18,9 @@ import pytest
 from config import Settings
 from monitoring.live_status_server import build_live_status_server
 from storage.database import Database
+from tests._network_guard import (
+    block_external_network_allow_loopback,  # noqa: F401 - autouse guard (Piece 20)
+)
 
 pytest.importorskip("playwright")
 from playwright.sync_api import sync_playwright
@@ -30,6 +33,16 @@ pytestmark = pytest.mark.skipif(
     not _CHROME_PATH.exists(),
     reason=f"real Chrome-for-Testing binary not staged at {_CHROME_PATH} on this machine",
 )
+
+
+def _loopback_only(page) -> None:
+    """Phase 2 Piece 20: the browser itself may only reach the test's own
+    loopback server -- the chart CDN and any other external request is
+    aborted, so a test run never touches the internet."""
+    from urllib.parse import urlsplit
+
+    page.route("**/*", lambda route: route.continue_()
+               if urlsplit(route.request.url).hostname in ("127.0.0.1", "localhost") else route.abort())
 
 
 @pytest.fixture
@@ -54,6 +67,7 @@ def page(dashboard_server):
     with sync_playwright() as p:
         browser = p.chromium.launch(executable_path=str(_CHROME_PATH))
         pg = browser.new_page(viewport={"width": 1440, "height": 900})
+        _loopback_only(pg)
         pg.goto(f"http://127.0.0.1:{port}/dashboard", wait_until="networkidle", timeout=20000)
         yield pg
         browser.close()

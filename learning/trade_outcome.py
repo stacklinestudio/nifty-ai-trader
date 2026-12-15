@@ -70,6 +70,14 @@ class TradeOutcomeRecord:
     stop_was_trailed: bool | None
     score_attribution: dict[str, Any] | None
     market_state_snapshot: dict[str, Any] | None  # the real Phase 1 decision-ledger entry, when available
+    # Phase 2 Piece 20, additive + optional: the execution facts needed to
+    # verify realized_pnl against the PaperBroker fills from this record
+    # alone -- realized_pnl == (exit_price - entry_price) * quantity -
+    # total_costs. None on records built before these existed.
+    quantity: int | None = field(default=None)
+    entry_order_id: str | None = field(default=None)
+    exit_order_id: str | None = field(default=None)
+    total_costs: float | None = field(default=None)
     ai_hypothesis_reference: str | None = field(default=None)  # set after an AI hypothesis, if any, is proposed for this trade
     # Phase 2 Piece 7: real, tick-level reconstructed price/P&L/MFE-MAE
     # evidence (data/option_price_reconstruction.py, learning/option_pnl.py)
@@ -116,6 +124,11 @@ class TradeOutcomeRecord:
             "market_state_snapshot": self.market_state_snapshot,
             "ai_hypothesis_reference": self.ai_hypothesis_reference,
             "option_price_evidence": self.option_price_evidence,
+            # Phase 2 Piece 20 (additive).
+            "quantity": self.quantity,
+            "entry_order_id": self.entry_order_id,
+            "exit_order_id": self.exit_order_id,
+            "total_costs": self.total_costs,
         }
 
 
@@ -164,4 +177,8 @@ def build_trade_outcome_record(
         stop_was_trailed=outcome.get("stop_was_trailed"),
         score_attribution=score_attribution,
         market_state_snapshot=market_state_snapshot,
+        quantity=execution.get("quantity"),
+        entry_order_id=execution.get("entry_order_id"),
+        exit_order_id=execution.get("exit_order_id"),
+        total_costs=execution.get("total_costs"),
     )
