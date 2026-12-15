@@ -9,6 +9,225 @@ This is an operational preflight, not a development piece: **no production-path 
 decision before Mon 21 Dec: the trading-calendar defect (section 6.4, B.1/B.3) and the counted-session
 definition (section 9.3).
 
+> **Update, Phase 2 Piece 22 (RC2).** The owner approved the calendar correction (B.3), eligibility Option B,
+> dashboard on this machine only, rehearsal **Fri 2026-12-18**, Stage 2 from **Mon 2026-12-21**, and
+> `RESEARCH_SEALED_FROM=2026-12-21`. RC2 corrects four items found by this preflight (section 0). **The Stage 2
+> baseline is now `v2.0.0-paper-rc2`**; RC1 (`b21ba08`) is unchanged and still tagged. Sections 1–12 below are the
+> original RC1 preflight; where RC2 changes them, section 0 says so.
+
+---
+
+## 0. Piece 22: RC2 corrections
+
+### 0.1 Fixture provenance: root cause and the 60 records
+
+**Where the 60 records are.** Only in a scratch fixture DB created by the preflight's evidence script (a temp
+folder outside the repo; `xmas_prod/paper.db`). The production DB never held them. Production counts and
+hashes were identical before and after this piece (section 0.6), and the preflight's own integrity table showed
+no audit-row change (2190 before and after). The temp DB is left as is.
+
+**What they actually are (correction to section 6.4).** I read every row of that DB: **no row contains
+`REAL_PRODUCTION`**. `audit_events` has no evidence-class column (`event_id, timestamp, agent, event_type,
+input_summary, output_summary, confidence, source, strategy_version`). The evidence class is written in exactly
+one place: the closed-trade outcome payload (`agents/trading_agents.py:564-565`, `PostTradeAgent`). No trade closed
+on the simulated 25 Dec, so nothing was stamped. The preflight phrase "60 audit rows stamped REAL_PRODUCTION" was
+inaccurate. The accurate version: the preflight script deliberately built its Orchestrator with the REAL class, to
+show what `main.py` would do, and that Orchestrator would have stamped any trade it closed. No correction record
+is needed (A.4), and no new `daily-reconcile` check was added, because nothing was written to production.
+
+**Root cause (plain language).** In RC1, `main.py:325` (`run_scheduled_day`) built the session Orchestrator with
+`evidence_class=REAL_PRODUCTION_EVIDENCE` as a **constant**. The stamp was a label on the entry point, not a
+conclusion about the session. A stub market client, a holiday, or a test harness that reached that function would
+all have been stamped "real". `validate_evidence_stamp` (`learning/evidence_provenance.py:40-46`) checks only that
+the value is a legal class name, not that it is deserved. That is why a fixture "passed the provenance checks":
+there was no check, only a spelling test. Confirmed on a clean RC1 worktree: `main.py` contains
+`evidence_class=REAL_PRODUCTION_EVIDENCE`.
+
+**Fix (RC2).** `main.py::resolve_session_evidence_class(settings, calendar, kite, now, *, dry_run=False)` returns
+REAL_PRODUCTION only when **all** of these hold:
+- paper mode;
+- not a dry run;
+- the wall-clock date is an NSE trading day per the holiday-aware calendar;
+- a Kite access token is configured;
+- `kite` is an instance of the real `kiteconnect.KiteConnect` class.
+
+Otherwise it returns `None` (no stamp, i.e. INSUFFICIENT_EVIDENCE) and logs one
+`session_evidence_not_real_production reasons=…` line naming every unmet condition. `run_scheduled_day` now passes
+that conclusion. Explicit fixtures still pass TEST_FIXTURE or SIMULATED as before.
+
+**What this does not prove.** It is an honesty guard against accidents, not cryptographic proof. A deliberate caller
+with the real client class on a trading day could still obtain the stamp. A stamp also says nothing about whether
+the market data that day was good; that is `daily-reconcile`'s and the daily report's job.
+
+**Every Orchestrator / evidence path**
+
+| Path | Stamp in RC1 | Stamp in RC2 | Test |
+|---|---|---|---|
+| `main.py::run_scheduled_day` (`start-day`, `run`) | **REAL_PRODUCTION, always** | REAL only if the resolver's five conditions hold, else none | `test_run_scheduled_day_with_a_stub_market_client_is_not_stamped_real`, `test_run_scheduled_day_passes_whatever_the_resolver_concludes`, resolver tests (genuine → REAL; stub client, no client, 25 Dec, Saturday, dry run, no token, live mode → none) |
+| `main.py::paper_dry_run` (`paper`, `agents`) | none | none | AST table test |
+| `backtest/daily_backtest.py` (`dry_run=True`) | SIMULATED | SIMULATED | AST table test |
+| `demo/demo_trade.py` | SIMULATED | SIMULATED | AST table test, Piece 16 tests |
+| Tests calling `run_scheduled_day` (`test_obsidian_wiring`, `test_live_status_server`; `test_process_lock` replaces it) | REAL (in their tmp DBs; none closes a trade) | resolver decides: none for any stub or missing client | full suite |
+| Tests calling `run_trading_day` / `start_day` / `Orchestrator` directly (`test_scheduler`, `test_start_day`, `test_live_context`, `test_supervision_quote_symbol`, `test_e2e_paper_lifecycle`, …) | what they pass: SIMULATED for `dry_run=True` (most test call sites), TEST_FIXTURE where passed explicitly, none otherwise | unchanged | full suite |
+
+`test_every_production_orchestrator_construction_has_its_expected_stamp` pins this table. It also requires that
+the REAL constant appears in exactly one `main.py` function, the resolver.
+
+**Downstream influence (A.5), from the code.**
+
+| Consumer | Reads the stamp? | Could a wrongly stamped record have influenced it? |
+|---|---|---|
+| Learning analysis: trade evaluations, `real_closed_trades`, per-class data sufficiency (the 20-day / 20-trade floor) | yes (`learning/learning_evidence.py:69`, `learning/learning_analysis.py:203-209`) | **Yes in principle**: a wrongly stamped closed trade would have counted as real. In fact no production trade exists (0 outcomes), so nothing was influenced. Unstamped records count as INSUFFICIENT and are excluded (tested). |
+| Calibration and pattern discovery | through the same per-class trade evaluations | same as above; actual influence none |
+| Strategy research | no: its class comes from the data snapshot (`research/strategy_research.py:200-210`; the CSV is HISTORICAL_ARCHIVE) | no |
+| Promotion evidence / registry | no: `promotion_evaluation` records from backtests; status needs a recorded `human_approved` decision regardless | no |
+| Dashboard "real closed trades" | yes (`monitoring/dashboard_analytics.py:1043`) | in principle yes; actual 0 |
+
+### 0.2 Christmas holiday calendar
+
+Source: the official NSE circular (`nsearchives.nseindia.com`) **could not be fetched**; both attempts timed out.
+Web search results quoting secondary sources (Dhan, Angel One, Kotak Neo) agree that Friday 2026-12-25 is an
+NSE equity / F&O holiday and that trading resumes Monday 2026-12-28. One result (Outlook Business) misstated the
+weekday, so it was not relied on. Following B.1, RC2 ships **2026-12-25 only**. No
+other 2026 date is listed, and none was guessed.
+
+- `data/calendar.py`: `NSE_TRADING_HOLIDAYS = {2026-12-25: "Christmas"}`, `HOLIDAY_LIST_VERIFIED_THROUGH =
+  2026-12-31`. The default `NseCalendar()` is now holiday-aware, so every consumer inherits it: `main.py`
+  (×3), `instrument_archive` (×4), `validate_archive`, `find_missing_previous_archive`, the scheduler and the
+  health gate. An explicit `NseCalendar(holidays=…)` still overrides.
+- Proven with tests:
+  - 25 Dec is not a trading day; 24, 28, 21 Dec and the recorded 2026-09-07 and 2026-09-08 are.
+  - On Mon 28 Dec the expected previous archive is **Thu 24 Dec** (`NO_GAP`), so the false "missing archive for
+    2026-12-25" warning is gone.
+  - A 25 Dec archive is rejected ("not a real NSE trading day").
+  - `run_trading_day` on 25 Dec returns `not_a_trading_day` without a single context fetch or sleep, and writes
+    0 signals, ledger rows or audit rows.
+  - `start_day` on 25 Dec skips capture, so no day report is produced.
+
+  Honest remainder: on a holiday `start-day` still starts the dashboard, runs the health gate, and attempts the
+  instrument archive, which the validator then rejects as "not a real NSE trading day" with a failure
+  notification. **Do not run anything on 25 Dec.**
+- Year boundary (B.3): `holiday_list_coverage_warning()`. From 2027-01-01, `health-gate`/`start-day` print
+  `WARNING: NSE holiday list only verified through 2026-12-31 …`, without changing the verdict (tested). The
+  Command Center *Application* block shows `NSE holiday list: EXPIRED — …` in red. The yearly task is in
+  `docs/LIMITATIONS.md` and runbook section 12. 2027 dates were not guessed; Republic Day 2027-01-26 is the first at
+  risk.
+- Left alone (B.4): the newest instrument archive is 2026-09-08, so Mon 21 Dec will warn "missing archive for
+  2026-12-18" unless the **Fri 18 Dec rehearsal** writes that day's archive.
+
+### 0.3 Kill switch at the execution boundary (fixture grade)
+
+Real data cannot produce this test: the best real confidence is 69.18, below 75, and the threshold is untouched.
+All boundary tests are fixture data stamped TEST_FIXTURE. **The kill switch remains unexercised on live data until a
+≥ 75 candidate genuinely occurs.**
+
+| C.2 item | Test | Result |
+|---|---|---|
+| (i) qualifying thesis, validation APPROVE, fresh data, market open, `KILL_SWITCH=true` | `test_risk_agent_refuses_a_fully_qualifying_trade_with_only_the_kill_switch_reason` | rejected with reasons **exactly** `["emergency kill switch enabled"]`; same context with the switch off → approved, no reasons |
+| (ii) handler calls `PaperBroker.place_order` zero times | `test_kill_switch_blocks_a_qualifying_candidate_at_the_execution_boundary` (spy on the real method) | 0 calls, `result.order is None`, broker `orders == {}`, 0 `open_positions` rows, 0 `PAPER_ORDER_SENT`/`PAPER_FILL` |
+| (iii) refusal audited; signal and ledger still written; TEST_FIXTURE | same test, plus `test_live_pipeline_boundary_signal_and_ledger_are_recorded_and_only_the_switch_decides[True]` (through the real `build_live_context`, confidence ≥ 75) | one `RISK_REJECTED` with only the kill-switch reason; `SIGNAL_CREATED` and `TRADE_PROPOSED` audited; **1 signal row and 1 decision-ledger row**; orchestrator stamp TEST_FIXTURE |
+| (iv) mutation control | `test_mutation_control_…places_exactly_one_paper_order` and the `[False]` case | identical fixture with the switch off: exactly **one** `place_order("…", "BUY", …)` call and one paper order, so both tests can fail |
+| (v) structure | Piece 21 `tests/test_execution_isolation.py` (reused), plus `isinstance(execution_agent.paper_broker, PaperBroker)` | `kite_executor` is imported by no production module; only `PaperBroker` receives order calls |
+| (vi) switch set while a position is open | `test_setting_the_kill_switch_never_strands_an_open_position` | the supervisor still exits: orders BUY then SELL, 0 open rows, outcome stamped TEST_FIXTURE. From the code, `kill_switch` is read only by `RiskAgent` (`agents/trading_agents.py:188`) and display code, never by supervision. No defect. |
+
+C.3: the kill switch is shown only in the Command Center *Application* block (`Kill switch: ON/OFF`, tested). The
+runbook's old "Risk & Execution" wording was wrong and is corrected. Precedence is proven in a subprocess test:
+with `.env.local` = `KILL_SWITCH=true` and no variable set, `Settings().kill_switch` is True; with
+`KILL_SWITCH=false` set in the process it is **False**. Precedence was not changed. The mitigation is the
+mandatory morning dashboard check (runbook section 2).
+
+### 0.4 Sealed-date validation
+
+- `config.py::validate_research_sealed_from`: exactly `\d{4}-\d{2}-\d{2}` (ASCII), then a real calendar date;
+  empty means not set. `Settings.validate()` calls it, so a typo stops **every** command at startup. `main()` now
+  turns any `validate()` error into one `configuration error: …` line on stderr and exits **2**, with no
+  traceback.
+- Defence in depth: `check_research_periods` re-validates, and a malformed value raises `SealedPeriodError` (fail
+  closed). On RC1 the malformed `21-12-2026` **silently disabled the guard**: a run touching 2026-12-22 was not
+  refused. Confirmed on a clean RC1 worktree.
+- The CLI prints `strategy-research refused: …` as one line and exits 1 for sealed and burned refusals; the
+  exception is kept for library callers.
+- Tests:
+  - rejected values: `20261221`, `2026-2-1`, `21-12-2026`, `2026-12-32`, `2026-13-01`, leading or trailing space,
+    `2026-12-21 # stage 2`, `2026-12-2l`, `yyyy-mm-dd`, `2026/12/21`, `2026-12-21T00:00`, `true`;
+  - accepted: `2026-12-21` and empty;
+  - burned-holdout boundaries: 08-09 allowed, 08-10 and 09-04 refused, 09-05 allowed;
+  - a run touching 2026-12-21 is refused, a run ending 2026-12-18 is allowed;
+  - both CLI messages are checked to be one line with no traceback.
+- The Command Center *Application* block shows `Research sealed from: 2026-12-21 / NOT SET`.
+
+### 0.5 RC2 commits, tests and diff
+
+- **Commit (a)** `bfb0b4315c10693140f6dd87d122b7595e7388c1`: code and tests. Tests were written first. On a clean RC1
+  worktree the new test module fails at collection (the API does not exist), and direct probes on RC1 confirmed
+  each defect: 25 Dec counted as a trading day; `21-12-2026` accepted and the guard disabled; the REAL constant in
+  `main.py`.
+- **Commit (b)**: this report, `docs/CONTROLLED_PAPER_TRADING_RUNBOOK.md` (RC2 checkout, log capture, precedence
+  warning, kill-switch location corrected, sealed-date format, section 12 yearly holiday task) and
+  `docs/LIMITATIONS.md`. Its hash is in `git log` and in the annotated tag `v2.0.0-paper-rc2`, which points at it.
+- Full suite after commit (a): **1370 passed in 482.58 s, 0 failed, 0 skipped** (JUnit: tests=1370, failures=0,
+  errors=0, skipped=0). That is 1319 + 51 new in `tests/test_rc2_corrections.py`, plus one updated assertion in
+  `tests/test_evidence_provenance_stamping.py` (it now pins the resolver instead of the constant). The second full
+  run, after commit (b), is recorded in the tag message.
+- Ruff: `All checks passed!` (ruff 0.16.4).
+- `git diff v2.0.0-paper-rc1..bfb0b43 --stat`, production code only: `config.py` +22/−1 (sealed-date validator
+  only), `data/calendar.py` (holiday list + coverage warning), `main.py` (resolver, wiring, one-line errors),
+  `monitoring/dashboard_analytics.py` +12 (two read-only rows), `monitoring/system_health_gate.py` (non-blocking
+  warnings), `research/strategy_research.py` +6 (re-validation). **Empty diff** for `risk/`, `execution/`,
+  `intelligence/`, `strategy/`, `agents/`, `learning/`, `backtest/`, `ops/`. No threshold, scoring, limit, sizing,
+  promotion or eligibility change.
+- Effective values (with `.env.local` loaded the way `main.py` loads it; only these printed): TRADING_MODE `paper`,
+  LIVE_TRADING_ENABLED `False`, live_execution_allowed `False`, SIGNAL_THRESHOLD `75.0`, MAX_TRADES_PER_DAY `3`.
+  **`KILL_SWITCH` is still `False` and `RESEARCH_SEALED_FROM` is still empty in `.env.local`.** The owner adds both
+  lines before the rehearsal.
+
+### 0.6 Production integrity (this piece made zero production writes)
+
+Baseline is this piece's start state, not the old 2190/267/267/0 table: the preflight appended 275
+`learning_memory` rows. Snapshot method as in section 10 (DB read with `mode=ro`, per-table row hashes).
+
+| Item | Before Piece 22 | After Piece 22 |
+|---|---|---|
+| DB file SHA-256 | `ffb5e8cf77c93270…` | identical |
+| `integrity_check` | ok | ok |
+| audit_events / signals / decision_ledger / learning_memory | 2190 / 267 / 267 / 275 | identical; every table's full row hash identical |
+| daily_metrics / trades / open_positions / snapshots / others | 0 / 0 / 0 / 436 / 0 | identical |
+| RAW 2026-09-07 / 2026-09-08 | `004203bfd623…` / `8e8064d48649…` | identical |
+| CSV extended / CSV 07-06→09-01 | `32c646b486b2…` / `0669ca6c8071…` | identical |
+| `reports/generated/` (3 files) | `ddd5b79a…` | identical |
+| Vault `NiftyAITrader/` (23 files) | `b17f6ef7…` | identical |
+
+Repeatability check with RC2 code (E.4): `python main.py backup --dest E:\nifty-ai-trader-backups\rc2_2026-12-15\db_backup`
+→ `nifty_ai_trader_backup_20261215T180034.db`, SHA-256 `060232fa256ff84ae502dc3dd64903f96dc40afaa2f8e2c2712c400720bcef1e`.
+That is **byte-identical to the preflight's backup 2**. Integrity ok, counts match, verified. `restore-check --day
+2026-09-08` PASS: manifest hash matches, 0 open positions, 0 outcomes. The production DB was unchanged and the temp
+restore copy was removed. No `--record` was run; this piece made **zero writes** to the production DB.
+
+### 0.7 Known limitations still open
+
+- The kill switch is unexercised on live data, and stays so until a genuine ≥ 75 candidate occurs.
+- There is no log file by default. The runbook's start command redirects output to `logs\`.
+- Dependencies are unpatched (89 advisories in 10 packages) and frozen for Stage 2. They are for a separate piece
+  between Stage 2 and Stage 3, followed by two re-observation sessions.
+- The 2027 NSE holiday list is not yet maintained. The warning starts 2027-01-01.
+- Only 2026-12-25 is listed for 2026, because the official circular was not reachable.
+- On a holiday `start-day` still attempts the instrument archive, which is rejected with a notification. Do not
+  run on holidays.
+- Mon 21 Dec will warn about the missing 18 Dec archive unless the rehearsal runs on Fri 18 Dec.
+- The evidence stamp is an accident guard, not cryptographic proof.
+- `restore-check` leaves its copy in `%TEMP%`.
+- C: and E: are one physical SSD: copy `E:\nifty-ai-trader-backups\` to a USB drive.
+
+### 0.8 Decisions still needed from the owner
+
+1. Approve RC2 (`v2.0.0-paper-rc2`) as the Stage 2 baseline, after reading 0.1–0.6.
+2. Accept or edit the counted-session definition (section 9.3) before Mon 21 Dec.
+3. Confirm the two `.env.local` lines are in place, typed exactly: `KILL_SWITCH=true`,
+   `RESEARCH_SEALED_FROM=2026-12-21`.
+4. Run the Fri 18 Dec rehearsal on RC2 and copy the E: backup folder to a USB drive.
+5. Optional: retry the NSE circular later and, if it is reachable, approve adding the full verified 2026 and 2027
+   lists in a separate small piece.
+
 ---
 
 ## 1. Repository and release
@@ -211,7 +430,7 @@ dirs/DB, network blocked):
 | Check | Production calendar | Calendar with 2026-12-25 |
 |---|---|---|
 | `is_trading_day(2026-12-25)` (Christmas, Friday) | **True** | False (2026-12-28: True) |
-| `run_trading_day` on 25 Dec, Kite quote still from 24 Dec | **runs**: 12 scans to cut-off, **60 audit rows stamped REAL_PRODUCTION** (12 × 5 event types, all `no candidate`), 0 signals, 0 orders | `not_a_trading_day`, 0 rows |
+| `run_trading_day` on 25 Dec, Kite quote still from 24 Dec | **runs**: 12 scans to cut-off, 60 audit rows (12 × 5 event types, all `no candidate`), 0 signals, 0 orders, in a scratch fixture DB. *Corrected in Piece 22 (section 0.1): these rows carry no evidence stamp. The fixture Orchestrator was built with the REAL class on purpose, to mirror `main.py`, but no trade closed, so nothing was stamped.* | `not_a_trading_day`, 0 rows |
 | `validate_archive` for a 25 Dec instrument archive | **valid** | invalid: "not a real NSE trading day" |
 | Gap check on Mon 28 Dec (archives 18, 21–24 Dec) | **"missing archive for 2026-12-25"** | none |
 
@@ -265,6 +484,9 @@ sleep disabled, clock synced, ≥ 5 GB free.
 
 ```powershell
 cd $HOME\Desktop\nifty-ai-trader
+# 0. Once, before the Fri 18 Dec rehearsal: the Stage 2 baseline is RC2 (working tree must be clean)
+git fetch --tags
+git checkout v2.0.0-paper-rc2
 .\.venv\Scripts\Activate.ps1
 # 1. Kite login with your private token-exchange step (writes KITE_ACCESS_TOKEN into .env.local).
 

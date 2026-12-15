@@ -57,12 +57,33 @@ Read the verdict:
 
 ### Start the session
 
-Stage 2 (observation, **no orders**):
+Stage 2 (observation, **no orders**). The Stage 2 baseline release is **`v2.0.0-paper-rc2`**. Check it out once
+before the rehearsal (the working tree must be clean). `.env.local` must contain `KILL_SWITCH=true` and
+`RESEARCH_SEALED_FROM=2026-12-21`, typed exactly. A malformed sealed date now stops startup with one
+`configuration error:` line.
+
+```powershell
+git fetch --tags
+git checkout v2.0.0-paper-rc2
+```
+
+Every Stage 2 morning:
 
 ```powershell
 $env:KILL_SWITCH = "true"
-python main.py start-day
+$env:PYTHONUNBUFFERED = "1"
+New-Item -ItemType Directory -Force logs | Out-Null
+$log = "logs\stage2_$(Get-Date -Format yyyy-MM-dd).log"
+cmd /c "python main.py start-day > `"$log`" 2>&1"
 ```
+
+To watch the session, open a second window and run `Get-Content "logs\stage2_$(Get-Date -Format yyyy-MM-dd).log" -Wait -Tail 30`.
+
+**Precedence (not a bug, do not rely on the file alone).** `main.py` loads `.env.local` *without* overriding
+variables already set in the PowerShell window. `$env:KILL_SWITCH = "true"` is a harmless second layer, but a
+stray `$env:KILL_SWITCH = "false"` left in a window silently wins over the file. **Mandatory check before
+09:15:** the dashboard Command Center → *Application* block shows **`Kill switch: ON`**. If it shows OFF, stop the
+session (Ctrl+C) and do not restart until it shows ON.
 
 Stage 3 (controlled paper trading, normal limits):
 
@@ -90,7 +111,10 @@ Open `http://127.0.0.1:8765/dashboard` on the laptop.
 - Every analytics panel shows its own badge: `LIVE` is good; `STALE` means that panel's data has not
   refreshed; `DISCONNECTED` means the browser cannot reach the app; `NO_DATA` means nothing has been recorded
   yet (normal for Research/Review).
-- Risk & Execution: daily loss limit 1,200, max 3 trades/day, kill switch ON in Stage 2.
+- Command Center → *Application* block: `Kill switch: ON` in Stage 2 (this is the **only** place the kill switch
+  is shown); `Research sealed from: 2026-12-21`; `NSE holiday list: verified through 2026-12-31` (shown in red as
+  `EXPIRED` once the date is past the maintained year; see section 12).
+- Risk & Execution: daily loss limit 1,200, max 3 trades/day.
 
 The confidence gate is **75**. The best confidence ever recorded live is **69.18**, so most days will show
 signals and **no trade**. That is the correct behaviour, not a fault. Never lower the threshold to force a trade.
@@ -184,8 +208,24 @@ Zero trades in Stage 3 is a valid outcome. Report it honestly; do not lower thre
 
 The 2026-08-10 → 2026-09-04 archive holdout is **burned** (looked at once, read-only, unrecorded). From the
 Stage-2 start date onward, all new data is genuinely unseen. Set `RESEARCH_SEALED_FROM=<Stage-2 start date>`
-in `.env.local`; `strategy-research` then refuses any run that would use a day on or after it, and refuses any
-run that trains or selects on the burned days. Unsealing is a human decision written down in advance.
+in `.env.local`, exactly `YYYY-MM-DD`, for example `2026-12-21`. Any other form (`21-12-2026`, `20261221`,
+spaces, a trailing comment) stops every command at startup with one `configuration error:` line. The research
+guard also refuses it on its own. `strategy-research` refuses any run that would use a day on or after the
+sealed date, and any run that trains or selects on the burned days. Each refusal prints one
+`strategy-research refused: …` line and exits 1. Unsealing is a human decision written down in advance.
+
+## 12. Yearly maintenance: NSE holiday list
+
+The calendar knows only the holidays listed in `data/calendar.py` (`NSE_TRADING_HOLIDAYS`), verified through
+`HOLIDAY_LIST_VERIFIED_THROUGH` (today **2026-12-31**, with 2026-12-25 the only listed date). From **2027-01-01**,
+an unlisted exchange holiday would be treated as a trading day. Republic Day 2027-01-26 is the first such risk.
+The health gate prints a `WARNING: NSE holiday list only verified through …` line and the dashboard shows
+`EXPIRED` in red. Neither blocks anything. Before each new year:
+- add that year's dates from the official NSE trading-holiday circular, cross-checked with a second source;
+- move `HOLIDAY_LIST_VERIFIED_THROUGH` forward;
+- run the full test suite and tag a release.
+
+Never guess dates. Until it is done, do not run on a known exchange holiday.
 
 ## 11. Incident escalation and rollback
 

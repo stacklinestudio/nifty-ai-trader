@@ -19,6 +19,17 @@
 - The default mode is paper. The dormant live adapter refuses every order unless live execution is explicitly
   allowed (`TRADING_MODE=live`, `LIVE_TRADING_ENABLED=true`, no kill switch) **and** the strategy is PROMOTED; no
   production module imports it. Live trading is out of scope.
-- The NSE calendar is conservative; maintain holiday data before unattended scheduling.
+- NSE holidays: the calendar lists only **2026-12-25** (`data/calendar.py`, verified through 2026-12-31; the
+  official circular could not be fetched on 2026-12-15, so the date rests on secondary sources). Earlier 2026 holidays
+  are not listed; that matters only for replays. From 2027-01-01 every weekday counts as a trading day until the 2027
+  list is added; the health gate and dashboard warn loudly but do not block. **Yearly task:** add the next year's
+  dates from the NSE circular before 1 January (runbook section 12).
+- Session provenance (Piece 22): a scheduled session is stamped REAL_PRODUCTION only when it is paper mode, not a
+  dry run, on an NSE trading day, with a configured access token and a genuine `kiteconnect.KiteConnect` client.
+  This is an honesty guard against accidents, not cryptographic proof. A deliberate caller with the real client
+  class on a trading day could still obtain the stamp.
+- The kill switch has been proven only on fixture data. It is unexercised on live data until a ≥ 75 candidate
+  genuinely occurs. The threshold is never lowered to exercise it.
+- No log file by default: logs go to the console (stderr). The runbook's start command redirects them to `logs\`.
 - `OptionSelector` filters option expiries against the real wall clock; ExecutionAgent order timestamps and canonical
   outcome record timestamps use the wall clock.
