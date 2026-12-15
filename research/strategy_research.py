@@ -85,6 +85,42 @@ UNDERLYING_PROXY_NOTE = "UNDERLYING PROXY: simulated index-point trades -- not o
 # --- methodology constants (fixed before any evaluation) ---
 WARMUP_DAYS = TECHNICAL_FEATURE_WINDOW_DAYS  # 10: never traded, history only
 FINAL_HOLDOUT_DAYS = 20
+# Phase 2 Piece 21: holdout periods already looked at. The Piece 18 real-archive
+# final holdout (its recorded first/last days) was evaluated once in a read-only
+# run that was never recorded, so the code cannot detect that look by itself.
+# These days may never again be used for training/selection; a final holdout
+# that overlaps them is reported BURNED.
+BURNED_HOLDOUT_PERIODS: tuple[tuple[str, str, str], ...] = (
+    ("2026-08-10", "2026-09-04",
+     "Piece 18 real-archive final holdout, evaluated once read-only on 2026-12-14 (unrecorded)"),
+)
+
+
+class SealedPeriodError(ValueError):
+    """A research run would use sealed or burned holdout days for selection."""
+
+
+def check_research_periods(pre_holdout: list[str], holdout: list[str], sealed_from: str | None) -> list[dict[str, Any]]:
+    """Refuses (SealedPeriodError) any run that would TRAIN/SELECT on a burned
+    holdout, or touch the sealed forward holdout at all; returns the burned
+    periods a final holdout overlaps (reported, never silently reused)."""
+    if sealed_from:
+        sealed = [d for d in (*pre_holdout, *holdout) if d >= sealed_from]
+        if sealed:
+            raise SealedPeriodError(
+                f"{len(sealed)} day(s) on/after the sealed forward holdout start {sealed_from}; "
+                "sealed data may not be used for research or tuning (restrict --end)")
+    overlaps = []
+    for first, last, why in BURNED_HOLDOUT_PERIODS:
+        used = [d for d in pre_holdout if first <= d <= last]
+        if used:
+            raise SealedPeriodError(
+                f"{len(used)} training/selection day(s) fall in the burned holdout {first}..{last} ({why}); "
+                "it must never be reused for tuning (restrict --start/--end)")
+        seen = [d for d in holdout if first <= d <= last]
+        if seen:
+            overlaps.append({"first": first, "last": last, "reason": why, "holdout_days_overlapping": len(seen)})
+    return overlaps
 TRAIN_DAYS = 60
 TEST_DAYS = 20
 STEP_DAYS = 20
@@ -489,6 +525,7 @@ def run_strategy_research(
     holdout_days: int = FINAL_HOLDOUT_DAYS,
     prior_holdout_access: dict[str, int] | None = None,
     settings: Settings | None = None,
+    sealed_from: str | None = None,
 ) -> dict[str, Any]:
     """Deterministic: identical inputs -> identical reports (no wall clock,
     no randomness beyond the fixed bootstrap seed)."""
@@ -508,9 +545,11 @@ def run_strategy_research(
     eval_days = all_days[WARMUP_DAYS:]
     holdout = eval_days[-holdout_days:] if len(eval_days) > holdout_days else []
     pre_holdout = eval_days[: len(eval_days) - len(holdout)]
+    settings = settings or Settings()
+    sealed_from = sealed_from if sealed_from is not None else (settings.research_sealed_from or None)
+    burned_overlaps = check_research_periods(pre_holdout, holdout, sealed_from)
     windows = walk_forward_windows(pre_holdout, anchored, cfg["train"], cfg["test"], cfg["step"])
     prior_holdout_access = prior_holdout_access or {}
-    settings = settings or Settings()
 
     reports = []
     for sid in strategy_ids:
@@ -552,7 +591,9 @@ def run_strategy_research(
         holdout_trades = [t for t in trades_by_value[holdout_value] if t["date"] in set(holdout)]
         holdout_info = {
             "days": len(holdout), "first": holdout[0] if holdout else None, "last": holdout[-1] if holdout else None,
-            "access_key": holdout_key, "evaluations_count": evaluations, "burned": evaluations > 1,
+            "access_key": holdout_key, "evaluations_count": evaluations,
+            "burned": evaluations > 1 or bool(burned_overlaps),
+            "burned_by_prior_look": [o["reason"] for o in burned_overlaps],
             "selected_params": {param_name: holdout_value} if param_name else {},
             "trade_days": len({t["date"] for t in holdout_trades}),
             "moderate_mean": (_mean_net(holdout_trades, "MODERATE_SLIPPAGE")
@@ -649,6 +690,7 @@ def run_strategy_research(
             "warmup_days": WARMUP_DAYS, "final_holdout_days": holdout_days, "walk_forward": cfg,
             "walk_forward_mode": "anchored" if anchored else "rolling", "windows": len(windows),
             "evaluation_days": len(eval_days), "pre_holdout_days": len(pre_holdout),
+            "sealed_forward_holdout_from": sealed_from, "burned_holdout_overlap": burned_overlaps,
             "trade_rules": {"entry": "open of the bar after the trigger bar", "stop_atr_multiple": STOP_ATR_MULTIPLE,
                             "target_atr_multiple": CANONICAL_TARGET_ATR, "exit_order": "stop first within a bar",
                             "max_trades_per_strategy_per_day": 1},

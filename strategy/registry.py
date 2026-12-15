@@ -177,3 +177,24 @@ def derive_strategy_status(store: MemoryStore, strategy_id: str, regime: str, as
     if set(decision["reasons"]) == {"human approval"}:
         return STATUS_VALIDATED
     return STATUS_REJECTED
+
+
+# Phase 2 Piece 21: the label every paper surface shows while no registered
+# strategy is PROMOTED (all DRAFT today). Read-only; never gates anything.
+DRAFT_PAPER_BANNER = "PAPER — DRAFT STRATEGIES (RESEARCH ONLY)"
+
+
+def promoted_strategy_ids(store: MemoryStore, as_of: datetime) -> list[str]:
+    """Strategy ids that are PROMOTED for at least one supported regime,
+    read through derive_strategy_status (the only status authority)."""
+    return sorted({
+        s.strategy_id for s in DEFAULT_REGISTRY for regime in s.supported_regimes
+        if derive_strategy_status(store, s.strategy_id, regime, as_of) == STATUS_PROMOTED
+    })
+
+
+def paper_research_banner(store: MemoryStore, as_of: datetime, trading_mode: str) -> str | None:
+    """DRAFT_PAPER_BANNER in paper mode whenever no strategy is PROMOTED."""
+    if trading_mode == "paper" and not promoted_strategy_ids(store, as_of):
+        return DRAFT_PAPER_BANNER
+    return None

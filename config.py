@@ -130,6 +130,10 @@ class Settings:
     # dashboard's own secret scrubbing, which matches "token" fields).
     dashboard_bind_host: str = os.getenv("DASHBOARD_BIND_HOST", "127.0.0.1")
     dashboard_access_token: str = os.getenv("DASHBOARD_ACCESS_TOKEN", "")
+    # Phase 2 Piece 21: start date (YYYY-MM-DD) of the SEALED forward holdout.
+    # Research runs that would use any day on/after it are refused (see
+    # research/strategy_research.py::check_research_periods). Empty = not set.
+    research_sealed_from: str = os.getenv("RESEARCH_SEALED_FROM", "")
 
     def validate(self) -> None:
         if self.trading_mode not in {"paper", "live"}:

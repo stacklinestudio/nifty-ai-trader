@@ -868,6 +868,31 @@ def review_learning_proposal(
     )
 
 
+def run_ops_command(args, settings: Settings) -> int:
+    """Phase 2 Piece 21: backup / restore-check / daily-reconcile. Exit code 0
+    only when every verification passed."""
+    from ops.backup import BackupError, backup_database, restore_check
+    from ops.reconcile import format_report, reconcile_day
+
+    try:
+        if args.command == "backup":
+            out = backup_database(Path(settings.database_path), Path(args.dest), datetime.datetime.now(IST))
+            print(json.dumps({k: out[k] for k in ("backup_path", "manifest_path", "sha256", "integrity_check",
+                                                  "counts_match", "table_counts", "verified")}, indent=2))
+            return 0 if out["verified"] else 1
+        if args.command == "restore-check":
+            out = restore_check(Path(args.backup), trading_day=args.day)
+            print(json.dumps(out, indent=2, default=str))
+            return 0 if out["passed"] else 1
+        day = datetime.date.fromisoformat(args.day) if args.day else datetime.datetime.now(IST).date()
+        report = reconcile_day(Path(settings.database_path), day, settings=settings)
+        print(format_report(report))
+        return 0 if report["result"] == "PASS" else 1
+    except (BackupError, FileNotFoundError) as exc:
+        print(f"{args.command} failed: {exc}")
+        return 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="NIFTY AI Trader V2 (paper-only by default)")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -946,6 +971,16 @@ def main() -> int:
     research_command.add_argument("--ai", action="store_true", help="ONE bounded Claude interpretation call")
     research_command.add_argument("--record", action="store_true", help="append the report to MemoryStore")
     research_command.add_argument("--output", default=None, help="write the JSON report to this NEW file")
+    # Phase 2 Piece 21: operator commands. Read-only on the live database;
+    # backups go to NEW files outside the repository; nothing is restored
+    # over production.
+    backup_command = sub.add_parser("backup")
+    backup_command.add_argument("--dest", required=True, help="directory OUTSIDE the repository for the new backup")
+    restore_command = sub.add_parser("restore-check")
+    restore_command.add_argument("--backup", required=True, help="a backup file written by `backup`")
+    restore_command.add_argument("--day", default=None, help="trading day whose daily-limit state to read back")
+    reconcile_command = sub.add_parser("daily-reconcile")
+    reconcile_command.add_argument("--day", default=None, help="YYYY-MM-DD (default: today, IST)")
     for name in (
         "health",
         "health-gate",
@@ -976,6 +1011,8 @@ def main() -> int:
             walk = None
         print(write_backtest_report(result, Path(args.output), walk))
         return 0
+    if args.command in {"backup", "restore-check", "daily-reconcile"}:
+        return run_ops_command(args, settings)
     if args.command == "daily-backtest":
         candles = pd.read_csv(args.data, parse_dates=["date"]).set_index("date")
         if candles.index.tz is None:

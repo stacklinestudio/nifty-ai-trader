@@ -89,6 +89,13 @@ def build_day_session_report(database: Database, settings: Settings, today: date
 
     a(f"# {iso} Live Session Report")
     a("")
+    # Phase 2 Piece 21: label paper research strategies explicitly.
+    from strategy.registry import paper_research_banner
+
+    banner = paper_research_banner(memory, datetime.now(IST), settings.trading_mode)
+    if banner:
+        a(f"> **{banner}** -- no registered strategy is PROMOTED; paper results are research evidence only.")
+        a("")
     a(f"**Trading day:** {iso} &middot; **Compiled:** {now_str}")
     a("")
     a(

@@ -186,3 +186,38 @@ def test_the_dashboard_token_is_treated_as_a_secret_by_the_analytics_redaction(t
 ])
 def test_loopback_detection(address, expected):
     assert lss.is_loopback_address(address) is expected
+
+
+# --- Phase 2 Piece 21: adversarial variants ----------------------------------------------
+
+ENCODED_ROUTES = (
+    "/%61pi/live-state", "/api/analytics/%2e%2e/live-state", "/api%2Flive-state", "/%2Fapi/analytics/command",
+    "/dashboard%00", "/./dashboard", "/static/fonts/..%2F..%2Fconfig.py", "/static/fonts/../../config.py",
+    "/api/analytics/command?" + "x=" + "A" * 4000, "/api/analytics/trading?token=%00" + TOKEN,
+)
+
+
+def test_encoded_and_traversal_variants_never_bypass_the_gate(tmp_path, monkeypatch):
+    settings = _settings(tmp_path, dashboard_access_token=TOKEN)
+    with _server(settings, monkeypatch) as server:
+        port = server.server_address[1]
+        for path in ENCODED_ROUTES:
+            status, body, _ = _get(port, path)
+            assert status in (401, 400, 414), (path, status)
+            assert TOKEN not in body and "dashboard_access_token" not in body
+
+
+def test_a_tampered_or_stale_session_cookie_is_rejected_and_rotation_revokes_sessions(tmp_path, monkeypatch):
+    settings = _settings(tmp_path, dashboard_access_token=TOKEN)
+    with _server(settings, monkeypatch) as server:
+        port = server.server_address[1]
+        _, _, headers = _get(port, f"/dashboard?token={TOKEN}")
+        session = headers["Set-Cookie"].split(";")[0]
+        name, value = session.split("=", 1)
+        tampered = f"{name}={value[:-1]}{'0' if value[-1] != '0' else '1'}"
+        assert _get(port, "/dashboard", {"Cookie": tampered})[0] == 401
+        assert _get(port, "/dashboard", {"Cookie": session})[0] == 200
+    (tmp_path / "r").mkdir()
+    rotated = _settings(tmp_path / "r", dashboard_access_token=TOKEN + "-rotated")
+    with _server(rotated, monkeypatch) as server:
+        assert _get(server.server_address[1], "/dashboard", {"Cookie": session})[0] == 401  # old session revoked

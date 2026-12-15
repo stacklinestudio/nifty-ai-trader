@@ -319,3 +319,40 @@ def test_fixture_class_snapshot_from_paths_is_labelled(tmp_path):
     assert snap.evidence_class == TEST_FIXTURE_EVIDENCE
     unknown = sr.snapshot_from_frame(make_candles(15, 10, seed=2), "MADE_UP", "x")
     assert unknown.evidence_class == "INSUFFICIENT_EVIDENCE"
+
+
+# --- Phase 2 Piece 21: sealed forward holdout + burned archive holdout ---
+
+
+def test_burned_holdout_days_can_never_be_used_for_training_or_selection():
+    pre = ["2026-08-05", "2026-08-06", "2026-08-07", "2026-08-10"]  # 08-10 is a burned day
+    with pytest.raises(sr.SealedPeriodError, match="burned holdout"):
+        sr.check_research_periods(pre, ["2026-08-11"], None)
+
+
+def test_a_holdout_overlapping_the_burned_period_is_reported_burned_not_hidden():
+    pre = ["2026-08-05", "2026-08-06", "2026-08-07"]
+    overlaps = sr.check_research_periods(pre, ["2026-08-10", "2026-08-11"], None)
+    assert overlaps and overlaps[0]["holdout_days_overlapping"] == 2
+
+
+def test_the_sealed_forward_holdout_refuses_any_research_on_or_after_its_start():
+    with pytest.raises(sr.SealedPeriodError, match="sealed forward holdout"):
+        sr.check_research_periods(["2027-01-04"], [], "2027-01-04")
+    assert sr.check_research_periods(["2027-01-01"], ["2027-01-02"], "2027-01-04") == []
+
+
+def test_burned_period_matches_the_recorded_piece_18_holdout_dates():
+    assert sr.BURNED_HOLDOUT_PERIODS[0][:2] == ("2026-08-10", "2026-09-04")
+
+
+def test_the_guard_runs_inside_every_research_run(small, monkeypatch):
+    days = [str(d) for d in sr._Context(small).days]
+    with pytest.raises(sr.SealedPeriodError):
+        sr.run_strategy_research(small, ("TREND_CONTINUATION",), live_gate=False, sensitivity=False,
+                                 window_config=WINDOWS, sealed_from=days[-5])
+    monkeypatch.setattr(sr, "BURNED_HOLDOUT_PERIODS", ((days[-3], days[-1], "fixture burned"),))
+    report = sr.run_strategy_research(small, ("TREND_CONTINUATION",), live_gate=False, sensitivity=False,
+                                      window_config=WINDOWS)
+    assert report["strategies"][0]["holdout"]["burned"] is True
+    assert report["methodology"]["burned_holdout_overlap"][0]["reason"] == "fixture burned"

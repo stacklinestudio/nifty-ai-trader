@@ -19,3 +19,9 @@ knowledge/*.sqlite
 .ruff_cache/
 *.csv
 !data/README.md
+# Phase 2 Piece 21: local-only artefacts that must never reach the PUBLIC repo.
+# The local Kite token-exchange script and the Obsidian vault.
+ee.py
+**/ee.py
+NiftyAITrader/
+*.sqlite

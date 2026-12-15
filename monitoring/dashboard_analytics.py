@@ -724,8 +724,17 @@ def build_command_panel(ctx: AnalyticsContext, db: _ReadOnlyDB, params: dict[str
                  "regime": regime, "signals_today": signals_today, "closed_trades_today": closed_today,
                  "open_positions": len(positions) if positions is not None else None,
                  "score_headroom": headroom, "latest": latest},
-        "view": {"banners": [], "blocks": blocks},
+        "view": {"banners": _draft_banner(ctx, store), "blocks": blocks},
     }
+
+
+def _draft_banner(ctx: AnalyticsContext, store: BoundedMemoryReader) -> list[dict[str, Any]]:
+    """Phase 2 Piece 21: the paper-research label, read through the registry."""
+    from strategy.registry import paper_research_banner
+
+    text = paper_research_banner(store, ctx.now, ctx.settings.trading_mode)
+    return [_banner("warn", f"{text} — paper results are research evidence only; nothing here is live-eligible")] \
+        if text else []
 
 
 def _recent_events(db: _ReadOnlyDB, types: tuple[str, ...], limit: int) -> list[dict[str, Any]]:
@@ -849,7 +858,7 @@ def build_trading_panel(ctx: AnalyticsContext, db: _ReadOnlyDB, params: dict[str
                    t["exit_reason"], EVIDENCE_LABELS.get(t["evidence_class"], t["evidence_class"]),
                    t["entry_order_id"] or UNAVAILABLE, t["exit_order_id"] or UNAVAILABLE]
                   for t in trades[:limit]]
-    banners = []
+    banners = _draft_banner(ctx, BoundedMemoryReader(db))
     if closed == 0:
         banners.append(_banner("info", NO_CLOSED_TRADES))
     banners.append(_banner("warn", "Signals are candidate scores, not trades. A recorded signal never implies an "

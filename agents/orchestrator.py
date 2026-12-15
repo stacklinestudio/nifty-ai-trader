@@ -75,6 +75,7 @@ from storage.database import Database
 from storage.models import SignalRecord
 from strategy.eligibility import evaluate_registry_eligibility
 from strategy.registry import DEFAULT_REGISTRY as DEFAULT_STRATEGY_REGISTRY
+from strategy.registry import STATUS_PROMOTED, derive_strategy_status
 from strategy.selection import select_strategy
 
 logger = configure_logger(__name__)
@@ -454,6 +455,20 @@ class Orchestrator:
                     "eligible_count": selection.eligible_count,
                     "eligible_strategy_ids": [r.strategy_id for r in eligibility_results if r.eligible],
                 }
+                # Phase 2 Piece 21, evidence only (never gates the order):
+                # the traded candidate setup's own registry status at entry,
+                # so every paper order/outcome is explicitly labelled as a
+                # research-only (non-PROMOTED) strategy where that applies.
+                candidate_setup = score_attribution.get("setup_type") if score_attribution else None
+                if candidate_setup:
+                    setup_status = derive_strategy_status(self.memory, candidate_setup, regime, now)
+                    strategy_eligibility_summary.update(
+                        candidate_setup_type=candidate_setup,
+                        candidate_setup_registry_status=setup_status,
+                        candidate_setup_execution_scope=(
+                            "PROMOTED" if setup_status == STATUS_PROMOTED else "PAPER_RESEARCH_ONLY"
+                        ),
+                    )
 
             artifact = build_decision_artifact(
                 now=now,
